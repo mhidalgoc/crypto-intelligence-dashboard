@@ -21917,8 +21917,9 @@
 
 // ============================================================================
 // PANEL 08 · SUITE DEFI, LIQUIDEZ CONCENTRADA Y RIESGO
-// Modal #panel8-defi-modal con 4 pestañas. Acceso desde sidebar 08 y dock.
-// No modifica otros módulos: solo añade modal, overlay, nav, dock y estilos.
+// Panel real #panel8-defi con 4 pestañas. Se conserva el modal antiguo oculto
+// solo como contenedor residual de compatibilidad; la navegación usa el panel.
+// No modifica otros módulos: añade panel, nav, dock y estilos.
 // ============================================================================
 (function initPanel8DefiModule() {
     const MODAL_ID = 'panel8-defi-modal';
@@ -22787,22 +22788,69 @@
     document.body.appendChild(overlay);
     document.body.appendChild(modal);
 
-    function openModal() {
-        overlay.style.display = 'block';
-        modal.style.display = 'block';
-        modal.scrollTop = 0;
+    // ------------------------------------------------------------------------
+    // Panel real de navegación (misma lógica y pestañas que el antiguo modal)
+    // ------------------------------------------------------------------------
+    const panelSection = document.createElement('section');
+    panelSection.className = 'view-panel';
+    panelSection.id = 'panel8-defi';
+    panelSection.setAttribute('data-panel', 'panel8-defi');
+    panelSection.setAttribute('aria-labelledby', 'p8-panel-title');
+    panelSection.innerHTML = `
+        <header class="section-heading">
+            <div class="section-heading-copy">
+                <div class="eyebrow"><span class="live-dot"></span> Panel 08 / DeFi &amp; Yields</div>
+                <h2 id="p8-panel-title">Suite DeFi, liquidez concentrada y riesgo</h2>
+                <p>Pools reales de DefiLlama, rangos Uniswap V3, impermanent loss, eficiencia de fees y watchlist de posiciones.</p>
+            </div>
+            <div class="heading-actions">
+                <span class="access-badge auto"><span class="access-dot"></span>DefiLlama · sin API key</span>
+            </div>
+        </header>
+        <div id="p8-panel-body" style="background:#0b0e14;border:1px solid #1f2937;border-radius:10px;padding:12px;"></div>
+    `;
+
+    const tabsHost = modal.querySelector('.p8-tabs');
+    if (tabsHost) panelSection.querySelector('#p8-panel-body').appendChild(tabsHost);
+    modal.querySelectorAll('[data-p8-pane]').forEach((pane) => {
+        panelSection.querySelector('#p8-panel-body').appendChild(pane);
+    });
+
+    const panelAnchor = document.getElementById('panel-golden-rules') || document.getElementById('panel-playbook');
+    if (panelAnchor && panelAnchor.parentElement) panelAnchor.parentElement.appendChild(panelSection);
+    else document.body.appendChild(panelSection);
+
+    function activatePanel() {
+        document.querySelectorAll('.view-panel').forEach((p) => p.classList.toggle('is-active', p === panelSection));
+        document.querySelectorAll('.nav-link, .mobile-nav a').forEach((link) => {
+            const isActive = link.getAttribute('data-panel-target') === 'panel8-defi';
+            link.classList.toggle('is-active', isActive);
+            if (isActive) link.setAttribute('aria-current', 'page');
+            else link.removeAttribute('aria-current');
+        });
+        document.body.dataset.activePanel = 'panel8-defi';
         switchTab(state.activeTab);
         if (!state.pools.length) loadPools(false);
+        window.requestAnimationFrame(() => {
+            panelSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+    }
+
+    function openPanel8() {
+        if (window.location.hash === '#panel8-defi') activatePanel();
+        else window.location.hash = 'panel8-defi';
+    }
+
+    function closePanel8() {
+        if (window.location.hash === '#panel8-defi') window.location.hash = 'panel-market';
+    }
+
+    function openModal() {
+        openPanel8();
     }
 
     function closeModal() {
-        modal.style.display = 'none';
-        overlay.style.display = 'none';
-        const activePanel = document.querySelector('.view-panel.is-active');
-        const target = activePanel ? activePanel.id : 'panel-market';
-        document.querySelectorAll('.nav-link, .mobile-nav a').forEach((link) => {
-            link.classList.toggle('is-active', link.getAttribute('data-panel-target') === target);
-        });
+        closePanel8();
     }
 
     document.getElementById('p8-close').addEventListener('click', closeModal);
@@ -22839,10 +22887,7 @@
             const scrim = document.getElementById('sidebar-scrim');
             if (sidebar) sidebar.classList.remove('is-open');
             if (scrim) scrim.classList.remove('is-open');
-            document.querySelectorAll('.nav-link, .mobile-nav a').forEach((link) => {
-                link.classList.toggle('is-active', link === a);
-            });
-            openModal();
+            openPanel8();
         });
         return a;
     }
@@ -22866,7 +22911,7 @@
             button.className = 'dock-btn is-green';
             button.title = 'Abrir la suite DeFi & Yields';
             button.innerHTML = '<span class="dock-icon">🌊</span><span class="dock-label">DeFi & Yields (P8)</span>';
-            button.addEventListener('click', openModal);
+            button.addEventListener('click', openPanel8);
             dock.appendChild(button);
             return;
         }
@@ -22875,7 +22920,7 @@
         fallback.type = 'button';
         fallback.style.cssText = 'position:fixed;right:16px;bottom:72px;z-index:999998;background:linear-gradient(135deg,#10b981,#059669);color:#000;border:1px solid #6ee7b7;padding:9px 14px;border-radius:8px;font-size:12px;font-weight:bold;cursor:pointer;box-shadow:0 10px 24px rgba(0,0,0,0.55);';
         fallback.textContent = '🌊 DeFi & Yields (P8)';
-        fallback.addEventListener('click', openModal);
+        fallback.addEventListener('click', openPanel8);
         document.body.appendChild(fallback);
     }
     installDockButton();
@@ -22883,9 +22928,14 @@
 
     if (window.lucide && typeof window.lucide.createIcons === 'function') window.lucide.createIcons();
 
+    window.addEventListener('hashchange', () => {
+        if (window.location.hash === '#panel8-defi') activatePanel();
+    });
+    if (window.location.hash === '#panel8-defi') window.setTimeout(activatePanel, 0);
+
     window.Panel8Defi = Object.freeze({
-        open: openModal,
-        close: closeModal,
+        open: openPanel8,
+        close: closePanel8,
         refreshPools: () => loadPools(true),
         getState: () => ({
             activeTab: state.activeTab,
@@ -30145,6 +30195,12 @@
         if (cached) return cached;
         const url = cgUrl(`https://api.coingecko.com/api/v3/coins/${encodeURIComponent(asset.id)}?localization=false&tickers=false&market_data=true&community_data=false&developer_data=false&sparkline=false`);
         const data = await fetchJson(url, 24000);
+        if (!data || !data.id || !data.symbol || !data.market_data) {
+            const status = data && data.status ? data.status : null;
+            const code = status && status.error_code ? status.error_code : '';
+            const message = status && status.error_message ? status.error_message : 'Respuesta incompleta de CoinGecko';
+            throw new Error(code ? `CoinGecko ${code}: ${message}` : message);
+        }
         return cacheSet(key, data);
     }
 
@@ -30235,6 +30291,15 @@
             if (bodyEl) {
                 bodyEl.innerHTML = `<div class="p3m-notice">La ficha maestra no está disponible ahora mismo. Las herramientas inferiores del Panel 03 siguen funcionando.<br /><br />Pulsa Reintentar para volver a consultar CoinGecko.</div>`;
             }
+            // Aunque CoinGecko falle, el activo seleccionado se propaga igualmente
+            // para que SMC, buscador, Studio y Quant Pro no se queden atrás.
+            syncAllPanel3Tools({
+                id: asset.id,
+                symbol,
+                binancePair: `${symbol}USDT`,
+                name: asset.name || symbol,
+                price: null
+            });
         }
     }
 

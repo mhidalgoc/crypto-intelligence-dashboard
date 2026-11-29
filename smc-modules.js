@@ -1227,6 +1227,31 @@
     getConfig: () => (lastRadarConfig ? { ...lastRadarConfig } : loadConfig())
   };
 
+  // Sincronización con el buscador maestro del Panel 03.
+  let pendingSmcSync = null;
+  let smcSyncTimer = null;
+
+  function queueSmcSync(symbol) {
+    const clean = sanitizeSymbol(symbol);
+    if (!clean) return;
+    if (smcSymbolInput) smcSymbolInput.value = clean;
+    pendingSmcSync = clean;
+    if (smcSyncTimer) return;
+    smcSyncTimer = window.setInterval(() => {
+      if (smcScanning || !pendingSmcSync) return;
+      const next = pendingSmcSync;
+      pendingSmcSync = null;
+      window.clearInterval(smcSyncTimer);
+      smcSyncTimer = null;
+      scanSmc(next, smcTimeframe);
+    }, 250);
+  }
+
+  window.addEventListener('panel3:assetChanged', (event) => {
+    const detail = event.detail || {};
+    queueSmcSync(detail.symbol || detail.binancePair || '');
+  });
+
   // Arranque: escaneo SMC del activo actual con 4H. El radar espera el botón.
   const currentSymbol = sanitizeSymbol(
     (document.getElementById('tcs-search-input') && document.getElementById('tcs-search-input').value)
