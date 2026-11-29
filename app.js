@@ -14740,6 +14740,34 @@
 
             <!-- PESTAÑA 3 · RADAR BINANCE ALPHA 100X -->
             <div class="p6-pane" data-p6-pane="3" style="display:none;">
+                <style>
+                    #p6-alpha-session.is-live { animation:p6AlphaBlink 1.8s ease-in-out infinite; border-color:#f59e0b; color:#fcd34d; background:rgba(245,158,11,.10); }
+                    @keyframes p6AlphaBlink { 0%,100% { opacity:1; } 50% { opacity:.55; } }
+                    .p6-alpha-phase-chip { background:#151924; color:#d1d5db; border:1px solid #374151; border-radius:99px; padding:4px 9px; font-size:9.5px; font-weight:700; cursor:pointer; }
+                    .p6-alpha-phase-chip:hover { border-color:#f59e0b; color:#fcd34d; }
+                    .p6-alpha-phase-chip.is-active { background:#f59e0b; color:#000; border-color:#f59e0b; }
+                    #p6-alpha-rules summary { list-style:none; }
+                    #p6-alpha-rules summary::-webkit-details-marker { display:none; }
+                    #p6-alpha-rules summary::before { content:'▸ '; color:#f59e0b; }
+                    #p6-alpha-rules[open] summary::before { content:'▾ '; }
+                    @media (max-width: 760px) {
+                        #p6-alpha-phase-filters { gap:4px; }
+                        .p6-alpha-phase-chip { font-size:9px; padding:3px 7px; }
+                    }
+                </style>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+                    <span id="p6-alpha-session" style="font-size:10px;color:#9ca3af;border:1px solid #374151;border-radius:99px;padding:4px 9px;">🌏 Calculando ventana asiática…</span>
+                    <span style="font-size:9px;color:#6b7280;">UTC 22:30–02:30 · 06:30–10:30 UTC+8</span>
+                </div>
+                <div id="p6-alpha-phase-filters" style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:8px;"></div>
+                <details id="p6-alpha-rules" style="background:#111827;border:1px solid #1f2937;border-radius:8px;padding:8px 10px;margin-bottom:10px;">
+                    <summary style="cursor:pointer;color:#facc15;font-size:11px;font-weight:700;">📋 Reglas Operativas Alpha 100x (6 Fases &amp; Salida)</summary>
+                    <div style="font-size:10px;color:#9ca3af;line-height:1.65;margin-top:8px;">
+                        <div>• <strong style="color:#e5e7eb;">Jerarquía:</strong> define la fase en <strong>4H</strong>, afina puntos de entrada en <strong>5m</strong> y valida lavados con la <strong>MA99 de 1H</strong>.</div>
+                        <div>• <strong style="color:#e5e7eb;">Nunca:</strong> short en Fase 4 por divergencia precio-volumen ni perseguir volumen récord en Fase 6.</div>
+                        <div>• <strong style="color:#e5e7eb;">Escalera de salida:</strong> 2–4 semanas ➔ parciales | Mecha 4H larga ➔ −50% | Pierde MA25 con volumen ➔ −50% | Pierde MA99 4H ➔ 100% fuera.</div>
+                    </div>
+                </details>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
                     <button id="p6-scan-alpha" style="background:#facc15;color:#000;border:none;padding:8px 14px;border-radius:6px;font-size:12px;font-weight:bold;cursor:pointer;">🔍 Escanear Binance Alpha (Ready 100X)</button>
                     <button id="p6-alpha-refresh" style="background:#1f2937;color:#d1d5db;border:1px solid #374151;padding:8px 14px;border-radius:6px;font-size:12px;font-weight:bold;cursor:pointer;">🔄 Refrescar</button>
@@ -14753,14 +14781,16 @@
                     </div>
                     <div id="p6-custom-result" style="display:none;margin-top:10px;"></div>
                 </div>
-                <div id="p6-alpha-status" style="font-size:11px;color:#9ca3af;margin-bottom:8px;">Pulsa "Escanear" para puntuar cada activo de Binance Alpha según su probabilidad de explotar (0–100%).</div>
+                <div id="p6-alpha-status" style="font-size:11px;color:#9ca3af;margin-bottom:8px;">Pulsa "Escanear" para puntuar cada activo de Binance Alpha, calcular su fase 4H/1H y activar la gestión de salida.</div>
                 <div id="p6-alpha-xray" style="display:none;margin-bottom:10px;"></div>
                 <div style="overflow-x:auto;border:1px solid #1f2937;border-radius:8px;max-height:440px;overflow-y:auto;">
-                    <table style="width:100%;border-collapse:collapse;font-size:12px;text-align:left;">
+                    <table style="width:100%;min-width:1180px;border-collapse:collapse;font-size:12px;text-align:left;">
                         <thead style="position:sticky;top:0;background:#151924;color:#9ca3af;border-bottom:1px solid #1f2937;z-index:2;">
                             <tr>
                                 <th style="padding:9px;">#</th><th style="padding:9px;">Activo Alpha</th><th style="padding:9px;">Curva 7d</th>
-                                <th style="padding:9px;">Readiness 100X</th><th style="padding:9px;">Desglose</th><th style="padding:9px;">Vol. 24h</th><th style="padding:9px;">Análisis</th>
+                                <th style="padding:9px;">Readiness 100X</th><th style="padding:9px;">Desglose</th>
+                                <th style="padding:9px;">Fase</th><th style="padding:9px;">Gestión</th><th style="padding:9px;">Ciclo</th>
+                                <th style="padding:9px;">Vol. 24h</th><th style="padding:9px;">Análisis</th>
                             </tr>
                         </thead>
                         <tbody id="p6-alpha-tbody"></tbody>
@@ -15259,6 +15289,366 @@
         return '#ef4444';
     }
 
+    // ------------------------------------------------------------------------
+    // MOTOR DE 6 FASES · MICROESTRUCTURA 4H / 1H
+    // ------------------------------------------------------------------------
+    const ALPHA_PHASES = {
+        1: {
+            label: '⚪ FASE 1: Consolidación',
+            color: '#9ca3af',
+            tip: 'Volatilidad comprimida y volumen plano. Esperar ruptura con volumen.'
+        },
+        2: {
+            label: '🟢 FASE 2: Arranque / Watchlist',
+            color: '#10b981',
+            tip: 'Primera explosión de volumen (≥2.5x) rompiendo una consolidación lateral previa.'
+        },
+        3: {
+            label: '🌊 FASE 3: Lavado 30–60%',
+            color: '#38bdf8',
+            tip: 'Retroceso del 28–60% manteniendo MA99 4H o peleando MA99 1H. Usar SL móvil 4H, no % fijo.'
+        },
+        4: {
+            label: '🚀 FASE 4: Sprint / Chips Controlados',
+            color: '#a78bfa',
+            tip: 'Precio sobre MA25 y MA99 4H con subida fuerte y volumen decreciente. ⚠️ NO Short por divergencia vol.'
+        },
+        5: {
+            label: '🔴 FASE 5: Pincho / Techo',
+            color: '#ef4444',
+            tip: 'Cerca de máximos con mecha superior larga o pérdida de MA25 4H con volumen alto.'
+        },
+        6: {
+            label: '⛔ FASE 6: Trampa Rebote',
+            color: '#b91c1c',
+            tip: 'Explosión de volumen tras colapso NO es fondo; evitar perseguir.'
+        }
+    };
+
+    const ALPHA_PHASE_CACHE_MS = 60000;
+    const alphaPhaseCache = new Map();
+    let alphaPhaseFilter = 'all';
+    let alphaScanRunId = 0;
+    let alphaRenderTimer = null;
+    let alphaFundingCache = { at: 0, map: new Map() };
+
+    function p6Sleep(ms) {
+        return new Promise((resolve) => window.setTimeout(resolve, ms));
+    }
+
+    function alphaAvg(values) {
+        const list = (values || []).map(Number).filter(Number.isFinite);
+        if (!list.length) return null;
+        return list.reduce((sum, value) => sum + value, 0) / list.length;
+    }
+
+    function alphaStd(values) {
+        const list = (values || []).map(Number).filter(Number.isFinite);
+        if (!list.length) return null;
+        const mean = alphaAvg(list);
+        return Math.sqrt(list.reduce((sum, value) => sum + (value - mean) ** 2, 0) / list.length);
+    }
+
+    function alphaSmaLast(values, period) {
+        if (!Array.isArray(values) || values.length < period) return null;
+        let sum = 0;
+        for (let i = values.length - period; i < values.length; i += 1) sum += values[i];
+        return sum / period;
+    }
+
+    function parseAlphaKlines(data) {
+        if (!Array.isArray(data) || !data.length) return [];
+        return data.map((item) => ({
+            time: Number(item[0]),
+            open: Number(item[1]),
+            high: Number(item[2]),
+            low: Number(item[3]),
+            close: Number(item[4]),
+            volume: Number(item[5])
+        })).filter((candle) => [candle.open, candle.high, candle.low, candle.close].every(Number.isFinite));
+    }
+
+    async function p6FetchKline(url) {
+        const attempt = async (target, timeoutMs = 12000) => {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const response = await fetch(target, { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+                if (response.ok) return await response.json();
+                if (response.status === 400 || response.status === 404) return null;
+                return undefined;
+            } catch (error) {
+                return undefined;
+            } finally {
+                window.clearTimeout(timer);
+            }
+        };
+
+        const direct = await attempt(url);
+        if (direct !== undefined) return direct;
+
+        const local = typeof window.QuantLocalProxy === 'function' ? window.QuantLocalProxy(url) : null;
+        if (local) {
+            const viaLocal = await attempt(local);
+            if (viaLocal !== undefined) return viaLocal;
+        }
+
+        const viaProxy = await attempt('https://api.allorigins.win/raw?url=' + encodeURIComponent(url));
+        return viaProxy !== undefined ? viaProxy : null;
+    }
+
+    async function loadAlphaPairData(symbol) {
+        const pair = `${String(symbol || '').toUpperCase()}USDT`;
+        const cached = alphaPhaseCache.get(pair);
+        if (cached && (Date.now() - cached.at) < ALPHA_PHASE_CACHE_MS) return cached.data;
+
+        const spot4 = `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(pair)}&interval=4h&limit=120`;
+        const fut4 = `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(pair)}&interval=4h&limit=120`;
+        const spot1 = `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(pair)}&interval=1h&limit=110`;
+        const fut1 = `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(pair)}&interval=1h&limit=110`;
+
+        let source = 'spot';
+        let k4 = parseAlphaKlines(await p6FetchKline(spot4));
+        if (!k4.length) {
+            source = 'futures';
+            k4 = parseAlphaKlines(await p6FetchKline(fut4));
+        }
+        if (!k4.length) {
+            const data = { available: false, reason: 'Sin OHLC en Binance Spot/Futures', pair };
+            alphaPhaseCache.set(pair, { at: Date.now(), data });
+            return data;
+        }
+
+        let k1 = parseAlphaKlines(await p6FetchKline(source === 'spot' ? spot1 : fut1));
+        if (!k1.length) {
+            k1 = parseAlphaKlines(await p6FetchKline(source === 'spot' ? fut1 : spot1));
+        }
+        const data = { available: true, k4, k1, source, pair };
+        alphaPhaseCache.set(pair, { at: Date.now(), data });
+        return data;
+    }
+
+    async function loadAlphaFundingMap() {
+        if (Date.now() - alphaFundingCache.at < ALPHA_PHASE_CACHE_MS) return alphaFundingCache.map;
+        const map = new Map();
+        try {
+            const data = await pfFetch('https://fapi.binance.com/fapi/v1/premiumIndex', 18000);
+            if (Array.isArray(data)) {
+                data.forEach((item) => {
+                    const rate = Number(item && item.lastFundingRate);
+                    if (item && item.symbol && Number.isFinite(rate)) map.set(item.symbol, rate * 100);
+                });
+            }
+        } catch (error) { /* sin funding */ }
+        alphaFundingCache = { at: Date.now(), map };
+        return map;
+    }
+
+    function findAlphaStart(k4) {
+        for (let i = 20; i < k4.length; i += 1) {
+            const prev = k4.slice(i - 20, i);
+            const avgVolume = alphaAvg(prev.map((candle) => candle.volume));
+            if (!(avgVolume > 0)) continue;
+            const minLow = Math.min(...prev.map((candle) => candle.low));
+            const maxHigh = Math.max(...prev.map((candle) => candle.high));
+            const lowRange = minLow > 0 && ((maxHigh - minLow) / minLow) <= 0.5;
+            if (lowRange && k4[i].volume >= 2.5 * avgVolume) return i;
+        }
+        return null;
+    }
+
+    function computeAlphaPhase(data, funding) {
+        if (!data || !data.available || !Array.isArray(data.k4) || data.k4.length < 30) {
+            return { available: false, pending: false, reason: (data && data.reason) || 'Sin OHLC suficiente' };
+        }
+        const k4 = data.k4;
+        const k1 = Array.isArray(data.k1) ? data.k1 : [];
+        const n = k4.length;
+        const closes = k4.map((candle) => candle.close);
+        const highs = k4.map((candle) => candle.high);
+        const lows = k4.map((candle) => candle.low);
+        const volumes = k4.map((candle) => candle.volume);
+        const price = closes[n - 1];
+        const ma25 = alphaSmaLast(closes, 25);
+        const ma99 = alphaSmaLast(closes, 99);
+        const ma99_1h = alphaSmaLast(k1.map((candle) => candle.close), 99);
+        const volAvg20 = alphaAvg(volumes.slice(-20));
+        const ratioVol = volAvg20 > 0 ? volumes[n - 1] / volAvg20 : null;
+        const cycle = k4.slice(-120);
+        const maxCiclo = Math.max(...cycle.map((candle) => candle.high));
+        const minCiclo = Math.min(...cycle.map((candle) => candle.low));
+        const drawdown = maxCiclo > 0 ? ((price / maxCiclo) - 1) * 100 : null;
+        const last2 = k4.slice(-2);
+        const mecha = Math.max(...last2.map((candle) => (candle.high - Math.max(candle.open, candle.close)) / Math.max(candle.high - candle.low, 1e-12)));
+        const startIndex = findAlphaStart(k4);
+        const days = startIndex != null ? (k4[n - 1].time - k4[startIndex].time) / 86400000 : null;
+        const change3 = n >= 19 ? ((price / closes[n - 19]) - 1) * 100 : null;
+        const change5 = n >= 31 ? ((price / closes[n - 31]) - 1) * 100 : null;
+        const recentVol = alphaAvg(volumes.slice(-6));
+        const earlierVol = alphaAvg(volumes.slice(-30, -6));
+        const volumeDecreasing = recentVol != null && earlierVol != null && earlierVol > 0 && recentVol < earlierVol * 0.85;
+        const prevHigh20 = n >= 21 ? Math.max(...highs.slice(-21, -1)) : null;
+        const breakout = prevHigh20 != null && price >= prevHigh20 * 0.995;
+        const last20 = closes.slice(-20);
+        const mean20 = alphaAvg(last20);
+        const range20 = mean20 > 0 ? (Math.max(...last20) - Math.min(...last20)) / mean20 : 1;
+        const volCv20 = volAvg20 > 0 ? alphaStd(volumes.slice(-20)) / volAvg20 : 1;
+        const compressed = range20 <= 0.12 && volCv20 <= 0.45;
+        const fundingPct = Number.isFinite(Number(funding)) ? Number(funding) : null;
+
+        let phase = 1;
+        if (drawdown != null && drawdown <= -45 && ratioVol != null && ratioVol >= 2.2) phase = 6;
+        else if (drawdown != null && drawdown >= -25 && (mecha >= 0.45 || (ma25 != null && price < ma25 && ratioVol != null && ratioVol >= 1.5))) phase = 5;
+        else if (ma25 != null && ma99 != null && price > ma25 && price > ma99
+            && ((change3 != null && change3 >= 12) || (change5 != null && change5 >= 20))
+            && volumeDecreasing) phase = 4;
+        else if (drawdown != null && drawdown <= -28 && drawdown >= -60
+            && ((ma99 != null && price >= ma99 * 0.98) || (ma99_1h != null && Math.abs((price / ma99_1h) - 1) <= 0.06))) phase = 3;
+        else if (ratioVol != null && ratioVol >= 2.5 && (breakout || (days != null && days <= 7))) phase = 2;
+
+        const phaseMeta = ALPHA_PHASES[phase];
+        let management;
+        if (ma99 != null && price < ma99) {
+            management = { label: '🔴 SALIR 100% (Bajo MA99 4H)', color: '#ef4444' };
+        } else if (mecha >= 0.45 || (ma25 != null && price < ma25 && ratioVol != null && ratioVol >= 1.5)) {
+            management = { label: '🟠 Reducir 50% (Mecha 4H / Pierde MA25)', color: '#f59e0b' };
+        } else if (ma25 != null && price > ma25) {
+            management = { label: '🟢 Mantener (SL Móvil 4H)', color: '#10b981' };
+        } else {
+            management = { label: '⚪ Vigilar MA25', color: '#9ca3af' };
+        }
+        const supportAbove = ma99_1h != null && price >= ma99_1h;
+        const supportText = ma99_1h != null ? `1H MA99: ${fmtCoinPrice(ma99_1h)}` : '1H MA99: N/D';
+        const supportColor = ma99_1h == null ? '#9ca3af' : (supportAbove ? '#10b981' : '#ef4444');
+        const fundingAlert = fundingPct != null && fundingPct < -0.10 && drawdown != null && drawdown <= -30;
+
+        const tooltip = [
+            `MA25 4H: ${ma25 != null ? fmtCoinPrice(ma25) : 'N/D'}`,
+            `MA99 4H: ${ma99 != null ? fmtCoinPrice(ma99) : 'N/D'}`,
+            `MA99 1H: ${ma99_1h != null ? fmtCoinPrice(ma99_1h) : 'N/D'}`,
+            `Drawdown: ${drawdown != null ? fmtPct(drawdown) : 'N/D'}`,
+            `Vol ratio: ${ratioVol != null ? ratioVol.toFixed(2) + 'x' : 'N/D'}`,
+            `Mecha 4H: ${(mecha * 100).toFixed(0)}%`,
+            `Día: ${days != null ? days.toFixed(0) : '—'}`,
+            `Funding: ${fundingPct != null ? fmtPct(fundingPct, 4) : 'N/D'}`
+        ].join(' · ');
+
+        return {
+            available: true,
+            pending: false,
+            phase,
+            label: phaseMeta.label,
+            color: phaseMeta.color,
+            tip: phaseMeta.tip,
+            tooltip,
+            metrics: { ma25, ma99, ma99_1h, volAvg20, ratioVol, maxCiclo, minCiclo, drawdown, mecha, days, change3, change5, compressed, breakout, funding: fundingPct },
+            management: { ...management, supportText, supportColor },
+            funding: fundingPct,
+            fundingAlert
+        };
+    }
+
+    async function p6MapLimit(items, limit, worker, onProgress) {
+        let cursor = 0;
+        let done = 0;
+        const concurrency = Math.max(1, Math.min(limit, items.length));
+        async function run() {
+            while (true) {
+                const index = cursor;
+                cursor += 1;
+                if (index >= items.length) return;
+                try { await worker(items[index], index); }
+                catch (error) { /* el activo queda N/D */ }
+                done += 1;
+                if (onProgress) onProgress(done, items.length);
+                await p6Sleep(85);
+            }
+        }
+        await Promise.all(Array.from({ length: concurrency }, run));
+    }
+
+    function scheduleAlphaRender() {
+        if (alphaRenderTimer) return;
+        alphaRenderTimer = window.setTimeout(() => {
+            alphaRenderTimer = null;
+            renderAlpha100x();
+        }, 250);
+    }
+
+    function alphaSessionInfo() {
+        const now = new Date();
+        const utcMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+        const active = utcMinutes >= (22 * 60 + 30) || utcMinutes <= (2 * 60 + 30);
+        const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 22, 30, 0));
+        if (now.getTime() >= next.getTime()) next.setUTCDate(next.getUTCDate() + 1);
+        return { active, next };
+    }
+
+    function updateAlphaSessionBadge() {
+        const el = document.getElementById('p6-alpha-session');
+        if (!el) return;
+        const info = alphaSessionInfo();
+        if (info.active) {
+            el.classList.add('is-live');
+            el.textContent = '🌏 Mañana Asiática (Liquidez Delgada — Vigilar Stops y Pinches)';
+        } else {
+            el.classList.remove('is-live');
+            const nextText = info.next.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+            el.textContent = `🌏 Próxima ventana asiática: ${nextText} (hora local)`;
+        }
+    }
+
+    function renderAlphaPhaseFilter() {
+        const box = document.getElementById('p6-alpha-phase-filters');
+        if (!box) return;
+        const counts = { all: alpha100x.length, 2: 0, 3: 0, 4: 0, 56: 0 };
+        alpha100x.forEach((row) => {
+            const phase = row.phase;
+            if (!phase || !phase.available) return;
+            if (phase.phase === 2) counts[2] += 1;
+            if (phase.phase === 3) counts[3] += 1;
+            if (phase.phase === 4) counts[4] += 1;
+            if (phase.phase >= 5) counts[56] += 1;
+        });
+        const buttons = [
+            ['all', `Todas (${counts.all})`],
+            ['2', `🟢 Fase 2 Arranque (${counts[2]})`],
+            ['3', `🌊 Fase 3 Lavado (${counts[3]})`],
+            ['4', `🚀 Fase 4 Sprint (${counts[4]})`],
+            ['56', `🔴 Fase 5/6 Riesgo (${counts[56]})`]
+        ];
+        box.innerHTML = buttons.map(([value, label]) => `<button type="button" class="p6-alpha-phase-chip${alphaPhaseFilter === value ? ' is-active' : ''}" data-p6-phase-filter="${value}">${label}</button>`).join('');
+    }
+
+    async function hydrateAlphaPhases(runId) {
+        const status = document.getElementById('p6-alpha-status');
+        const fundingMap = await loadAlphaFundingMap();
+        if (runId !== alphaScanRunId) return;
+        let completed = 0;
+        let withOhlc = 0;
+        let noOhlc = 0;
+        await p6MapLimit(alpha100x, 4, async (row) => {
+            if (runId !== alphaScanRunId) return;
+            const pair = `${String(row.coin.symbol || '').toUpperCase()}USDT`;
+            const data = await loadAlphaPairData(row.coin.symbol);
+            if (runId !== alphaScanRunId) return;
+            const analysis = computeAlphaPhase(data, fundingMap.get(pair));
+            row.phase = analysis;
+            completed += 1;
+            if (analysis.available) withOhlc += 1;
+            else noOhlc += 1;
+            if (completed % 4 === 0) {
+                scheduleAlphaRender();
+                if (status) status.innerHTML = `⏳ Calculando fases 4H/1H: <strong>${completed}/${alpha100x.length}</strong> · ${withOhlc} con OHLC · ${noOhlc} N/D`;
+            }
+        });
+        if (runId !== alphaScanRunId) return;
+        renderAlpha100x();
+        if (status) {
+            status.innerHTML = `✅ ${alpha100x.length} activos Alpha puntuados · Fases: <strong>${withOhlc}</strong> con OHLC y <strong>${noOhlc}</strong> sin OHLC/DEX. Pulsa <strong>🔬 90d</strong> para el gráfico de cada activo.`;
+        }
+    }
+
     async function scanAlpha100x(force) {
         const status = document.getElementById('p6-alpha-status');
         const tbody = document.getElementById('p6-alpha-tbody');
@@ -15267,33 +15657,86 @@
             renderAlpha100x();
             return;
         }
+        const runId = ++alphaScanRunId;
         status.innerHTML = '⏳ Descargando lista Binance Alpha (con sparkline 7d) y puntuando cada activo...';
-        tbody.innerHTML = '<tr><td colspan="7" style="padding:16px;color:#9ca3af;">Cargando y calculando Readiness 100X...</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="10" style="padding:16px;color:#9ca3af;">Cargando y calculando Readiness 100X...</td></tr>';
         try {
             const url = 'https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&category=binance-alpha-spotlight&order=market_cap_desc&per_page=100&page=1&sparkline=true&price_change_percentage=24h,7d,30d';
             const data = await pfFetch(url, 25000);
+            if (runId !== alphaScanRunId) return;
             if (!Array.isArray(data) || !data.length) throw new Error('Lista vacía de Binance Alpha');
-            alpha100x = data.map((c) => ({ coin: c, r: computeReadiness(c) })).sort((a, b) => b.r.score - a.r.score);
+            alpha100x = data.map((c) => ({
+                coin: c,
+                r: computeReadiness(c),
+                phase: { pending: true, available: false }
+            })).sort((a, b) => b.r.score - a.r.score);
             alpha100xAt = now;
             renderAlpha100x();
-            status.innerHTML = `✅ ${data.length} activos de Binance Alpha puntuados. <strong>Readiness</strong> = % de condiciones para un movimiento 100X. Pulsa <strong>🔬 90d</strong> para ver el gráfico y la afirmación de cada activo.`;
+            status.innerHTML = `✅ ${data.length} activos puntuados. Calculando fases 4H/1H en lotes controlados...`;
+            void hydrateAlphaPhases(runId);
         } catch (e) {
+            if (runId !== alphaScanRunId) return;
             status.innerHTML = `<span style="color:#ef4444;">⚠️ ${esc(e.message)}</span>`;
-            tbody.innerHTML = `<tr><td colspan="7" style="padding:16px;color:#fca5a5;">${esc(e.message)}</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="10" style="padding:16px;color:#fca5a5;">${esc(e.message)}</td></tr>`;
         }
     }
 
     function renderAlpha100x() {
         const tbody = document.getElementById('p6-alpha-tbody');
+        renderAlphaPhaseFilter();
         if (!alpha100x.length) {
-            tbody.innerHTML = '<tr><td colspan="7" style="padding:14px;color:#9ca3af;">Sin datos. Pulsa Escanear.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="10" style="padding:14px;color:#9ca3af;">Sin datos. Pulsa Escanear.</td></tr>';
             return;
         }
-        const chip = (label, val) => `<span style="display:inline-block;font-size:9px;color:#9ca3af;background:#0b0e14;border:1px solid #1f2937;border-radius:4px;padding:1px 4px;margin:1px;">${label} ${val}</span>`;
-        tbody.innerHTML = alpha100x.map((row, i) => {
+        const visibleRows = alpha100x.filter((row) => {
+            if (alphaPhaseFilter === 'all') return true;
+            const phase = row.phase;
+            if (!phase || !phase.available) return false;
+            if (alphaPhaseFilter === '56') return phase.phase >= 5;
+            return phase.phase === Number(alphaPhaseFilter);
+        });
+        if (!visibleRows.length) {
+            tbody.innerHTML = '<tr><td colspan="10" style="padding:14px;color:#9ca3af;">No hay activos que cumplan el filtro de fase seleccionado.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = visibleRows.map((row, i) => {
             const c = row.coin, r = row.r;
             const color = scoreColor(r.score);
             const up = (c.price_change_percentage_7d_in_currency || 0) >= 0;
+            const phase = row.phase;
+            let phaseCell;
+            if (!phase || phase.pending) {
+                phaseCell = '<span style="font-size:10px;color:#6b7280;">⏳</span>';
+            } else if (!phase.available) {
+                phaseCell = `<span title="${esc(phase.reason || 'Sin OHLC en Binance')}" style="font-size:9px;color:#6b7280;border:1px solid #1f2937;border-radius:4px;padding:1px 4px;cursor:help;">N/D</span>`;
+            } else {
+                const meta = ALPHA_PHASES[phase.phase] || ALPHA_PHASES[1];
+                phaseCell = `<span title="${esc(phase.tooltip + ' · ' + meta.tip)}" style="display:inline-block;font-size:9px;font-weight:800;color:${meta.color};background:${meta.color}15;border:1px solid ${meta.color}55;border-radius:4px;padding:2px 5px;white-space:nowrap;cursor:help;">${esc(meta.label)}</span>`
+                    + (phase.phase === 4 ? '<div style="font-size:8px;color:#f59e0b;margin-top:3px;">⚠️ NO Short por divergencia vol</div>' : '');
+            }
+
+            let managementCell;
+            if (!phase || phase.pending) {
+                managementCell = '<span style="font-size:10px;color:#6b7280;">⏳</span>';
+            } else if (!phase.available) {
+                managementCell = '<span style="font-size:9px;color:#6b7280;">N/D</span>';
+            } else {
+                managementCell = `<div style="font-size:9px;font-weight:700;color:${phase.management.color};white-space:nowrap;">${esc(phase.management.label)}</div><div style="font-size:8.5px;color:${phase.management.supportColor};margin-top:2px;">${esc(phase.management.supportText)}</div>`;
+            }
+
+            let cycleCell;
+            if (!phase || phase.pending) {
+                cycleCell = '<span style="font-size:10px;color:#6b7280;">⏳</span>';
+            } else if (!phase.available) {
+                cycleCell = '<span style="font-size:9px;color:#6b7280;">N/D</span>';
+            } else {
+                const days = phase.metrics.days;
+                const highRisk = days != null && days >= 14;
+                cycleCell = `<div style="font-size:9px;color:#e5e7eb;white-space:nowrap;">⏱ Día ${days != null ? Math.max(0, Math.floor(days)) : '—'}</div>`
+                    + (highRisk ? '<div style="font-size:8px;color:#f59e0b;margin-top:2px;">⚠️ Ventana de Alto Riesgo (2–4 sem) — Tomar Parciales</div>' : '')
+                    + (phase.fundingAlert ? '<div style="font-size:8px;color:#fca5a5;margin-top:2px;">⚠️ Funding Extremo ≠ Piso</div>' : '');
+            }
+
             return `<tr data-p6-alpha90="${esc(c.id)}" style="border-bottom:1px solid #1f2937;background:${r.score >= 75 ? 'rgba(6,78,59,0.18)' : 'transparent'};cursor:pointer;">
                 <td style="padding:8px;color:#6b7280;">${i + 1}</td>
                 <td style="padding:8px;">
@@ -15310,6 +15753,9 @@
                     </div>
                 </td>
                 <td style="padding:8px;">${r.checks.map((ch) => `<span title="${esc(ch.why)}" style="display:inline-block;font-size:9px;color:${MET_COLOR[ch.met]};background:#0b0e14;border:1px solid #1f2937;border-radius:4px;padding:1px 4px;margin:1px;cursor:help;">${MET_ICON[ch.met]} ${MET_SHORT[ch.key]} ${ch.pts}</span>`).join('')}</td>
+                <td style="padding:8px;min-width:150px;">${phaseCell}</td>
+                <td style="padding:8px;min-width:180px;">${managementCell}</td>
+                <td style="padding:8px;min-width:150px;">${cycleCell}</td>
                 <td style="padding:8px;color:#60a5fa;">${fmtUSD(c.total_volume)}</td>
                 <td style="padding:8px;"><button data-p6-alpha90="${esc(c.id)}" style="background:#facc15;color:#000;border:none;padding:4px 9px;border-radius:5px;cursor:pointer;font-size:11px;font-weight:bold;">🔬 90d</button></td>
             </tr>`;
@@ -15776,6 +16222,15 @@
         const btn = e.target.closest('[data-p6-alpha90]');
         if (btn) analyzeAlpha90d(btn.getAttribute('data-p6-alpha90'));
     });
+    document.getElementById('p6-alpha-phase-filters')?.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-p6-phase-filter]');
+        if (!button) return;
+        alphaPhaseFilter = button.getAttribute('data-p6-phase-filter') || 'all';
+        renderAlpha100x();
+    });
+    updateAlphaSessionBadge();
+    renderAlphaPhaseFilter();
+    window.setInterval(updateAlphaSessionBadge, 30000);
 
     // --- Watchlist (persistente) ---
     function readWatchlist() {
