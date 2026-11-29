@@ -20436,7 +20436,10 @@
         .p1q-tab:hover { filter:brightness(1.15); }
         .p1q-tab.is-active { background:#facc15; color:#000; border-color:#facc15; }
         .p1q-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:10px; margin-bottom:14px; }
-        .p1q-kpi { background:#111827; border:1px solid #1f2937; border-radius:10px; padding:12px; min-height:92px; }
+        .p1q-kpi { background:#111827; border:1px solid #1f2937; border-radius:10px; padding:12px; min-height:92px; position:relative; padding-right:30px; }
+        .p1q-info-btn { position:absolute; top:9px; right:9px; width:18px; height:18px; padding:0; border-radius:50%; border:1px solid #374151; background:#151924; color:#facc15; font-size:11px; font-weight:700; line-height:1; cursor:pointer; display:flex; align-items:center; justify-content:center; }
+        .p1q-info-btn:hover { border-color:#facc15; filter:brightness(1.2); }
+        .p1q-info-box { margin-top:8px; background:#0b0e14; border:1px solid #374151; border-left:3px solid #facc15; border-radius:6px; padding:7px 8px; font-size:9px; color:#d1d5db; line-height:1.45; }
         .p1q-kpi-label { font-size:9px; color:#9ca3af; text-transform:uppercase; letter-spacing:.06em; }
         .p1q-kpi-value { font-size:20px; font-weight:800; color:#facc15; margin-top:3px; line-height:1.1; }
         .p1q-kpi-sub { font-size:9px; color:#9ca3af; margin-top:4px; line-height:1.35; }
@@ -20535,15 +20538,25 @@
                     <div class="p1q-kpi-sub" id="p1q-kpi-pnl-pct">0.00%</div>
                 </div>
                 <div class="p1q-kpi">
+                    <button type="button" class="p1q-info-btn" data-p1q-info="health" aria-expanded="false" aria-label="Explicación de salud del portafolio">ⓘ</button>
                     <div class="p1q-kpi-label">Salud del portafolio</div>
                     <div class="p1q-kpi-value" id="p1q-kpi-rsi">—</div>
                     <div class="p1q-kpi-sub" id="p1q-kpi-rsi-sub">RSI 1D ponderado + capital en ganancias</div>
                     <div class="p1q-kpi-sub">En ganancias: <span id="p1q-kpi-profit">—</span></div>
+                    <div class="p1q-info-box" data-p1q-info-box="health" style="display:none;">
+                        <strong>Qué mide:</strong> RSI 1D ponderado por el valor actual de cada posición + % del capital en ganancias.<br />
+                        Menos de 35: miedo / oportunidad · 35–65: neutral · más de 65: sobrecalentado. No es una nota fundamental ni una señal de compra.
+                    </div>
                 </div>
                 <div class="p1q-kpi">
+                    <button type="button" class="p1q-info-btn" data-p1q-info="quality" aria-expanded="false" aria-label="Explicación de calidad de entradas">ⓘ</button>
                     <div class="p1q-kpi-label">Calidad de entradas</div>
                     <div class="p1q-kpi-value" id="p1q-kpi-quality">—</div>
                     <div class="p1q-kpi-sub" id="p1q-kpi-quality-sub">Capital bajo VWAP 30D</div>
+                    <div class="p1q-info-box" data-p1q-info-box="quality" style="display:none;">
+                        <strong>Qué mide:</strong> % del valor actual comprado al menos un 3% por debajo del VWAP de 30 días.<br />
+                        Mide disciplina de entrada, no garantiza beneficio futuro. Solo cuenta activos con datos de Binance; los tokens solo de CoinGecko se excluyen.
+                    </div>
                 </div>
                 <div class="p1q-kpi">
                     <div class="p1q-kpi-label">Mejor / Peor del día</div>
@@ -20574,6 +20587,22 @@
     // Eventos
     // ------------------------------------------------------------------------
     function bindPortfolioEvents(root) {
+        root.querySelectorAll('[data-p1q-info]').forEach((button) => {
+            button.addEventListener('click', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                const key = button.getAttribute('data-p1q-info');
+                root.querySelectorAll('[data-p1q-info-box]').forEach((box) => {
+                    if (box.getAttribute('data-p1q-info-box') !== key) box.style.display = 'none';
+                });
+                const box = root.querySelector(`[data-p1q-info-box="${key}"]`);
+                if (!box) return;
+                const isOpen = box.style.display === 'block';
+                box.style.display = isOpen ? 'none' : 'block';
+                button.setAttribute('aria-expanded', String(!isOpen));
+            });
+        });
+
         const form = root.querySelector('#p1q-add-form');
         if (form) form.addEventListener('submit', (event) => {
             event.preventDefault();
