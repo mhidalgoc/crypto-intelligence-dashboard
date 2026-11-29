@@ -5643,10 +5643,14 @@
     eth: {
       label: 'Ethereum',
       nativeSymbol: 'ETH',
+      nativeName: 'Ether',
       priceSymbol: 'ETH',
       coingeckoId: 'ethereum',
       decimals: 18,
       type: 'evm',
+      moralis: 'eth',
+      alchemy: 'eth-mainnet',
+      blockscout: 'https://eth.blockscout.com',
       rpc: 'https://ethereum-rpc.publicnode.com',
       rpcFallbacks: ['https://cloudflare-eth.com'],
       explorer: 'https://etherscan.io/address/',
@@ -5658,10 +5662,14 @@
     bnb: {
       label: 'BNB Chain',
       nativeSymbol: 'BNB',
+      nativeName: 'BNB',
       priceSymbol: 'BNB',
       coingeckoId: 'binancecoin',
       decimals: 18,
       type: 'evm',
+      moralis: 'bsc',
+      alchemy: 'bnb-mainnet',
+      binplorer: 'https://api.binplorer.com',
       rpc: 'https://bsc-dataseed.binance.org',
       rpcFallbacks: ['https://bsc-rpc.publicnode.com'],
       explorer: 'https://bscscan.com/address/',
@@ -5673,6 +5681,7 @@
     sol: {
       label: 'Solana',
       nativeSymbol: 'SOL',
+      nativeName: 'Solana',
       priceSymbol: 'SOL',
       coingeckoId: 'solana',
       decimals: 9,
@@ -5688,6 +5697,7 @@
     sui: {
       label: 'Sui',
       nativeSymbol: 'SUI',
+      nativeName: 'Sui',
       priceSymbol: 'SUI',
       coingeckoId: 'sui',
       decimals: 9,
@@ -5703,12 +5713,13 @@
     xrp: {
       label: 'XRP Ledger',
       nativeSymbol: 'XRP',
+      nativeName: 'XRP',
       priceSymbol: 'XRP',
       coingeckoId: 'ripple',
       decimals: 6,
       type: 'xrp',
-      rpc: 'https://s1.ripple.com:51234/',
-      rpcFallbacks: ['https://xrplcluster.com/'],
+      rpc: 'https://xrplcluster.com/',
+      rpcFallbacks: ['https://s1.ripple.com:51234/'],
       explorer: 'https://xrpscan.com/account/',
       gmgn: 'xrp',
       bubblemaps: 'xrp',
@@ -5718,11 +5729,13 @@
     btc: {
       label: 'Bitcoin',
       nativeSymbol: 'BTC',
+      nativeName: 'Bitcoin',
       priceSymbol: 'BTC',
       coingeckoId: 'bitcoin',
       decimals: 8,
       type: 'btc',
       rpc: 'https://mempool.space/api/address/',
+      rpcFallbacks: ['https://blockstream.info/api/address/'],
       explorer: 'https://mempool.space/address/',
       gmgn: 'btc',
       bubblemaps: 'btc',
@@ -5732,10 +5745,14 @@
     base: {
       label: 'Base',
       nativeSymbol: 'ETH',
+      nativeName: 'Ether',
       priceSymbol: 'ETH',
       coingeckoId: 'ethereum',
       decimals: 18,
       type: 'evm',
+      moralis: 'base',
+      alchemy: 'base-mainnet',
+      blockscout: 'https://base.blockscout.com',
       rpc: 'https://mainnet.base.org',
       rpcFallbacks: ['https://base-rpc.publicnode.com'],
       explorer: 'https://basescan.org/address/',
@@ -5747,10 +5764,14 @@
     arbitrum: {
       label: 'Arbitrum',
       nativeSymbol: 'ETH',
+      nativeName: 'Ether',
       priceSymbol: 'ETH',
       coingeckoId: 'ethereum',
       decimals: 18,
       type: 'evm',
+      moralis: 'arbitrum',
+      alchemy: 'arb-mainnet',
+      blockscout: 'https://arbitrum.blockscout.com',
       rpc: 'https://arb1.arbitrum.io/rpc',
       rpcFallbacks: ['https://arbitrum-one-rpc.publicnode.com'],
       explorer: 'https://arbiscan.io/address/',
@@ -5782,6 +5803,44 @@
     if (clear) clear.addEventListener('click', clearWallets);
     if (save) save.addEventListener('click', saveCurrentWallet);
     byId('clear-whale-alerts')?.addEventListener('click', clearWhaleAlerts);
+
+    renderWalletIndexerStatus();
+    const indexerModal = byId('wallet-indexer-modal');
+    if (indexerModal && indexerModal.parentElement !== document.body) {
+      document.body.appendChild(indexerModal);
+    }
+    byId('wallet-indexer-btn')?.addEventListener('click', openWalletIndexerModal);
+    byId('wallet-indexer-save')?.addEventListener('click', saveWalletIndexerFromModal);
+    byId('wallet-indexer-clear')?.addEventListener('click', clearWalletIndexerFromModal);
+    byId('wallet-indexer-key')?.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        saveWalletIndexerFromModal();
+      }
+    });
+    $$('[data-wallet-indexer-close]').forEach((element) => {
+      element.addEventListener('click', closeWalletIndexerModal);
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') closeWalletIndexerModal();
+    });
+
+    byId('wallet-token-search')?.addEventListener('input', (event) => {
+      walletAssetView.search = String(event.target.value || '').trim().toLowerCase();
+      if (phase3State.currentWallet) renderWalletTokenPortfolio(phase3State.currentWallet);
+    });
+    byId('wallet-token-hide-dust')?.addEventListener('change', (event) => {
+      walletAssetView.hideDust = Boolean(event.target.checked);
+      if (phase3State.currentWallet) renderWalletTokenPortfolio(phase3State.currentWallet);
+    });
+    byId('wallet-token-body')?.addEventListener('click', async (event) => {
+      const button = event.target.closest('[data-copy-contract]');
+      if (!button) return;
+      const contract = button.getAttribute('data-copy-contract') || '';
+      if (!contract) return;
+      if (await copyToClipboard(contract)) showToast('Contrato copiado al portapapeles.', 'success');
+      else showToast('No se pudo copiar el contrato.', 'warning');
+    });
 
     $$('[data-wallet-network]').forEach((button) => {
       button.addEventListener('click', () => {
@@ -5900,34 +5959,18 @@
     if (!config) throw new Error('Red no soportada');
     if (!validateWalletAddress(network, address)) throw new Error('Dirección inválida');
 
-    const nativeBalance = await fetchNativeBalance(network, address);
-    let price = null;
-    let priceSource = 'Sin precio';
-    try {
-      const quote = await fetchWalletPrice(config.priceSymbol, config.coingeckoId);
-      if (quote) {
-        price = quote.price;
-        priceSource = quote.source;
-      }
-    } catch (error) {
-      console.warn('[Wallet Price]', error);
-    }
-
-    const usd = price != null && Number.isFinite(nativeBalance) ? nativeBalance * price : null;
-    let tokenResult = { tokens: [], ok: false };
-    try {
-      tokenResult = await fetchWalletTokens(network, address, config);
-    } catch (error) {
-      console.warn('[Wallet Tokens]', error);
-    }
-    const tokens = (() => {
-      if (tokenResult.ok) return Array.isArray(tokenResult.tokens) ? tokenResult.tokens : [];
-      const previousSnapshot = phase3State.walletSnapshots[`${network}:${address}`];
-      const fallback = tokensFromWalletSnapshot(previousSnapshot);
-      return fallback.length ? fallback : (Array.isArray(tokenResult.tokens) ? tokenResult.tokens : []);
-    })();
+    const result = await fetchWalletAssets(network, address);
+    const assets = await enrichWalletAssets(result.assets || [], config);
+    const nativeAsset = assets.find((asset) => asset.isNative) || null;
+    const nativeBalance = nativeAsset ? nativeAsset.balance : 0;
+    const price = nativeAsset && Number.isFinite(nativeAsset.priceUsd) ? nativeAsset.priceUsd : null;
+    const priceSource = nativeAsset && nativeAsset.source ? nativeAsset.source : 'Sin precio';
+    const usd = nativeAsset && Number.isFinite(nativeAsset.valueUsd)
+      ? nativeAsset.valueUsd
+      : (price != null ? nativeBalance * price : null);
+    const tokens = assets.filter((asset) => !asset.isNative).map(assetToLegacyWalletToken);
     const tokensUsd = tokens.reduce((sum, token) => sum + (Number.isFinite(token.usd) ? token.usd : 0), 0);
-    const totalUsd = (Number.isFinite(usd) ? usd : 0) + tokensUsd;
+    const totalUsd = assets.reduce((sum, asset) => sum + (Number.isFinite(asset.valueUsd) ? asset.valueUsd : 0), 0);
     const tokenChanges = detectWalletBalanceChanges({
       id: `${network}:${address}`,
       network,
@@ -5935,8 +5978,9 @@
       alias: alias || '',
       symbol: config.nativeSymbol,
       price
-    }, nativeBalance, tokens, tokenResult.ok);
+    }, nativeBalance, tokens, result.ok);
     const fetchedAt = Date.now();
+    const indexer = readWalletIndexerConfig();
     return {
       id: `${network}:${address}`,
       network,
@@ -5948,10 +5992,15 @@
       price,
       priceSource,
       usd,
+      assets,
+      assetsNote: result.note || '',
+      assetsOk: result.ok,
+      indexerProvider: indexer.provider,
+      indexerActive: Boolean(indexer.apiKey),
       tokens,
       tokensUsd,
-      totalUsd: Number.isFinite(totalUsd) && totalUsd > 0 ? totalUsd : usd,
-      tokensAvailable: tokenResult.ok,
+      totalUsd: Number.isFinite(totalUsd) && totalUsd > 0 ? totalUsd : (Number.isFinite(usd) ? usd : 0),
+      tokensAvailable: result.ok,
       tokenChanges,
       explorerUrl: `${config.explorer}${encodeURIComponent(address)}`,
       gmgnUrl: `https://gmgn.ai/${config.gmgn}/address/${encodeURIComponent(address)}`,
@@ -6027,16 +6076,33 @@
   }
 
   async function rpcRequest(url, method, params) {
-    const data = await fetchJSON(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method, params }),
-      timeout: 15000,
-      retries: 0
-    });
-    if (data && data.error) throw new Error(data.error.message || 'Error RPC');
-    if (!data || data.result == null) throw new Error('RPC sin resultado');
-    return data.result;
+    const body = JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method, params });
+    const attempts = [url];
+    if (typeof window.QuantLocalProxy === 'function') {
+      const local = window.QuantLocalProxy(url);
+      if (local && !attempts.includes(local)) attempts.push(local);
+    }
+    const userProxy = externalProxyAttempt(url, attempts);
+    if (userProxy) attempts.push(userProxy);
+
+    let lastError = null;
+    for (const target of attempts) {
+      try {
+        const data = await fetchJSON(target, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body,
+          timeout: 15000,
+          retries: 0
+        });
+        if (data && data.error) throw new Error(data.error.message || 'Error RPC');
+        if (!data || data.result == null) throw new Error('RPC sin resultado');
+        return data.result;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError || new Error('RPC no disponible');
   }
 
   async function rpcRequestWithFallback(config, method, params) {
@@ -6093,6 +6159,1008 @@
     const fractionText = fraction.toString().padStart(decimals, '0');
     const numeric = Number(`${whole.toString()}.${fractionText}`);
     return negative ? -numeric : numeric;
+  }
+
+  // ------------------------------------------------------------------------
+  // MOTOR MULTICHAIN DINÁMICO · PANEL 01 (8 REDES, SIN LISTAS FIJAS)
+  // ------------------------------------------------------------------------
+  const WALLET_INDEXER_STORAGE = 'crypto_p1_wallet_indexer_v2';
+  const WALLET_PRICE_TTL_MS = 60000;
+  const WALLET_STABLE_SYMBOLS = new Set([
+    'USD', 'USDT', 'USDC', 'USDC.E', 'USDBC', 'DAI', 'USDE', 'FDUSD', 'TUSD',
+    'PYUSD', 'RLUSD', 'FRAX', 'LUSD', 'GHO', 'USD1', 'USDD', 'BUSD'
+  ]);
+
+  let walletIndexerCache = null;
+  let walletNativePriceCache = { at: 0, map: {} };
+  const walletAssetView = { walletId: '', search: '', hideDust: false };
+
+  const walletSleep = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
+
+  function readWalletIndexerConfig() {
+    if (walletIndexerCache) return walletIndexerCache;
+    let config = { provider: 'moralis', apiKey: '' };
+    try {
+      const raw = JSON.parse(window.localStorage.getItem(WALLET_INDEXER_STORAGE) || 'null');
+      if (raw && typeof raw === 'object') {
+        config = {
+          provider: raw.provider === 'alchemy' ? 'alchemy' : 'moralis',
+          apiKey: typeof raw.apiKey === 'string' ? raw.apiKey.trim() : ''
+        };
+      }
+    } catch (error) {
+      // Configuración corrupta: se usa el estado sin clave.
+    }
+    walletIndexerCache = config;
+    return config;
+  }
+
+  function writeWalletIndexerConfig(provider, apiKey) {
+    const payload = {
+      provider: provider === 'alchemy' ? 'alchemy' : 'moralis',
+      apiKey: String(apiKey == null ? '' : apiKey).trim()
+    };
+    try {
+      window.localStorage.setItem(WALLET_INDEXER_STORAGE, JSON.stringify(payload));
+    } catch (error) {
+      console.warn('[Wallet Indexer] No se pudo guardar en localStorage', error);
+    }
+    walletIndexerCache = payload;
+    renderWalletIndexerStatus();
+    return payload;
+  }
+
+  function renderWalletIndexerStatus() {
+    const element = byId('wallet-indexer-status');
+    if (!element) return;
+    const config = readWalletIndexerConfig();
+    if (config.apiKey) {
+      element.classList.add('is-active');
+      element.textContent = `🟢 EVM Full Index Activo · ${config.provider === 'alchemy' ? 'Alchemy' : 'Moralis'}`;
+      element.title = 'Tokens ERC-20 descubiertos con el indexador configurado. La clave solo vive en este navegador.';
+    } else {
+      element.classList.remove('is-active');
+      element.textContent = '🟡 Configura clave gratis para tokens EVM (SOL/SUI/XRP/BTC ya funcionan sin clave)';
+      element.title = 'Ethereum, BNB Chain, Base y Arbitrum mostrarán solo el saldo nativo hasta que pegues una API key gratuita.';
+    }
+  }
+
+  function openWalletIndexerModal() {
+    const config = readWalletIndexerConfig();
+    const modal = byId('wallet-indexer-modal');
+    if (modal && modal.parentElement !== document.body) document.body.appendChild(modal);
+    const provider = byId('wallet-indexer-provider');
+    const key = byId('wallet-indexer-key');
+    const feedback = byId('wallet-indexer-feedback');
+    if (provider) provider.value = config.provider;
+    if (key) key.value = config.apiKey;
+    if (feedback) {
+      feedback.textContent = config.apiKey ? 'Ya hay una clave guardada en este navegador.' : 'Sin clave configurada.';
+      feedback.className = 'wallet-indexer-feedback';
+    }
+    if (modal) modal.hidden = false;
+    window.setTimeout(() => {
+      const target = byId('wallet-indexer-key');
+      if (target) target.focus();
+    }, 30);
+  }
+
+  function closeWalletIndexerModal() {
+    const modal = byId('wallet-indexer-modal');
+    if (modal) modal.hidden = true;
+  }
+
+  function saveWalletIndexerFromModal() {
+    const provider = byId('wallet-indexer-provider');
+    const keyInput = byId('wallet-indexer-key');
+    const feedback = byId('wallet-indexer-feedback');
+    const apiKey = keyInput ? keyInput.value.trim() : '';
+    const selected = provider ? provider.value : 'moralis';
+    if (!apiKey) {
+      if (feedback) {
+        feedback.textContent = '⚠️ Pega una API key válida o pulsa Borrar.';
+        feedback.className = 'wallet-indexer-feedback is-error';
+      }
+      return;
+    }
+    writeWalletIndexerConfig(selected, apiKey);
+    if (feedback) {
+      feedback.textContent = '✅ Clave guardada solo en este navegador.';
+      feedback.className = 'wallet-indexer-feedback is-ok';
+    }
+    showToast('Indexador EVM configurado. Vuelve a consultar la wallet para ver todos sus tokens.', 'success');
+    window.setTimeout(closeWalletIndexerModal, 700);
+  }
+
+  function clearWalletIndexerFromModal() {
+    const provider = byId('wallet-indexer-provider');
+    const keyInput = byId('wallet-indexer-key');
+    const feedback = byId('wallet-indexer-feedback');
+    writeWalletIndexerConfig(provider ? provider.value : 'moralis', '');
+    if (keyInput) keyInput.value = '';
+    if (feedback) {
+      feedback.textContent = 'Clave eliminada. EVM volverá al saldo nativo por RPC público.';
+      feedback.className = 'wallet-indexer-feedback';
+    }
+    showToast('API key del indexador eliminada.', 'info');
+  }
+
+  function walletTokenExplorer(config, contract) {
+    if (!contract) return '';
+    const base = String(config.explorer || '').replace(/address\/?$/, '');
+    if (!base) return '';
+    return `${base}token/${contract}`;
+  }
+
+  function normalizeWalletAsset(parts) {
+    const balance = Number(parts.balance);
+    const priceUsd = Number(parts.priceUsd);
+    const valueUsd = Number(parts.valueUsd);
+    const validPrice = Number.isFinite(priceUsd) && priceUsd > 0 ? priceUsd : null;
+    const validBalance = Number.isFinite(balance) ? balance : 0;
+    let resolvedValue = null;
+    if (Number.isFinite(valueUsd)) resolvedValue = valueUsd;
+    else if (validPrice != null) resolvedValue = validBalance * validPrice;
+    return {
+      symbol: String(parts.symbol || '').trim() || 'TOKEN',
+      name: String(parts.name || '').trim() || String(parts.symbol || '').trim() || 'Token',
+      contract: String(parts.contract || '').trim(),
+      balance: validBalance,
+      priceUsd: validPrice,
+      valueUsd: resolvedValue,
+      logo: String(parts.logo || '').trim(),
+      isNative: Boolean(parts.isNative),
+      isSpam: Boolean(parts.isSpam),
+      explorerUrl: String(parts.explorerUrl || ''),
+      key: parts.key || (parts.isNative ? 'native' : `contract:${String(parts.contract || '').toLowerCase()}`),
+      source: String(parts.source || ''),
+      unconfirmed: Number.isFinite(Number(parts.unconfirmed)) ? Number(parts.unconfirmed) : null,
+      isDust: false
+    };
+  }
+
+  function makeNativeWalletAsset(config, address, balance, source) {
+    return normalizeWalletAsset({
+      symbol: config.nativeSymbol,
+      name: config.nativeName || config.label || config.nativeSymbol,
+      contract: '',
+      balance,
+      priceUsd: null,
+      valueUsd: null,
+      logo: '',
+      isNative: true,
+      isSpam: false,
+      explorerUrl: `${config.explorer}${encodeURIComponent(address)}`,
+      key: 'native',
+      source: source || 'RPC'
+    });
+  }
+
+  function assetToLegacyWalletToken(asset) {
+    const key = String(asset.key || '');
+    const kind = key.startsWith('mint:') ? 'spl'
+      : key.startsWith('coin:') ? 'sui'
+        : key.startsWith('line:') ? 'xrpl'
+          : 'evm';
+    return {
+      key: asset.key,
+      kind,
+      symbol: asset.symbol,
+      name: asset.name,
+      address: asset.contract,
+      amount: asset.balance,
+      decimals: 0,
+      price: asset.priceUsd,
+      source: asset.source,
+      usd: asset.valueUsd,
+      logo: asset.logo,
+      isSpam: asset.isSpam
+    };
+  }
+
+  async function loadWalletNativePrices() {
+    if (Date.now() - walletNativePriceCache.at < WALLET_PRICE_TTL_MS) return walletNativePriceCache.map;
+    const symbols = ['BTC', 'ETH', 'BNB', 'SOL', 'SUI', 'XRP'];
+    const map = {};
+    try {
+      const pairs = symbols.map((symbol) => `${symbol}USDT`);
+      const url = `https://api.binance.com/api/v3/ticker/price?symbols=${encodeURIComponent(JSON.stringify(pairs))}`;
+      const data = await fetchJSON(url, { timeout: 9000, retries: 0 });
+      if (Array.isArray(data)) {
+        data.forEach((row) => {
+          const price = toFiniteNumber(row && row.price);
+          if (row && row.symbol && price != null && price > 0) map[String(row.symbol).replace(/USDT$/, '')] = price;
+        });
+      }
+    } catch (error) {
+      console.warn('[Wallet Prices] Binance no respondió', error);
+    }
+    if (!Object.keys(map).length) {
+      const fallbackIds = { BTC: 'bitcoin', ETH: 'ethereum', BNB: 'binancecoin', SOL: 'solana', SUI: 'sui', XRP: 'ripple' };
+      try {
+        const ids = Object.values(fallbackIds).join(',');
+        const data = await fetchPublic(`https://api.coingecko.com/api/v3/simple/price?ids=${ids}&vs_currencies=usd`, { timeout: 12000 });
+        Object.entries(fallbackIds).forEach(([symbol, id]) => {
+          const price = toFiniteNumber(data && data[id] && data[id].usd);
+          if (price != null && price > 0) map[symbol] = price;
+        });
+      } catch (error) {
+        // Sin precios nativos: los activos quedan valorados a 0.
+      }
+    }
+    walletNativePriceCache = { at: Date.now(), map };
+    return map;
+  }
+
+  async function fetchWalletDexQuotes(contracts, chainHint) {
+    const unique = [...new Set((contracts || []).map((item) => String(item || '').trim()).filter(Boolean))];
+    const quotes = {};
+    const hint = String(chainHint || '').toLowerCase();
+    for (let index = 0; index < unique.length; index += 30) {
+      const chunk = unique.slice(index, index + 30);
+      try {
+        const url = `https://api.dexscreener.com/latest/dex/tokens/${chunk.map(encodeURIComponent).join(',')}`;
+        const data = await fetchPublic(url, { timeout: 12000, cacheKey: `wallet-dex ${chunk.join(',')}` });
+        const pairs = data && Array.isArray(data.pairs) ? data.pairs : [];
+        pairs.forEach((pair) => {
+          if (!pair) return;
+          const base = pair.baseToken || {};
+          const address = String(base.address || '').toLowerCase();
+          if (!address) return;
+          if (!chunk.some((item) => item.toLowerCase() === address)) return;
+          const price = Number(pair.priceUsd);
+          if (!Number.isFinite(price) || price <= 0) return;
+          const liquidity = Number(pair.liquidity && pair.liquidity.usd) || 0;
+          const chainId = String(pair.chainId || '').toLowerCase();
+          const score = liquidity + (hint && chainId === hint ? 1e12 : 0);
+          const current = quotes[address];
+          if (current && current.score >= score) return;
+          quotes[address] = {
+            score,
+            price,
+            symbol: String(base.symbol || '').trim(),
+            name: String(base.name || '').trim(),
+            logo: String((pair.info && pair.info.imageUrl) || '').trim()
+          };
+        });
+      } catch (error) {
+        // Lote sin respuesta: el token queda sin precio de mercado.
+      }
+      if (index + 30 < unique.length) await walletSleep(120);
+    }
+    return quotes;
+  }
+
+  function applyStablecoinPrice(asset) {
+    if (asset.isNative) return;
+    if (Number(asset.priceUsd) > 0) return;
+    const symbol = String(asset.symbol || '').toUpperCase();
+    if (!WALLET_STABLE_SYMBOLS.has(symbol)) return;
+    asset.priceUsd = 1;
+    asset.valueUsd = asset.balance;
+    asset.source = asset.source ? `${asset.source} · stable` : 'Stablecoin';
+  }
+
+  async function enrichWalletAssets(assets, config) {
+    const list = Array.isArray(assets) ? assets : [];
+    if (!list.length) return list;
+
+    let nativePrices = {};
+    try {
+      nativePrices = await loadWalletNativePrices();
+    } catch (error) {
+      nativePrices = {};
+    }
+    list.forEach((asset) => {
+      if (!asset.isNative) return;
+      const price = Number(nativePrices[asset.symbol]);
+      if (Number.isFinite(price) && price > 0) {
+        asset.priceUsd = price;
+        asset.valueUsd = asset.balance * price;
+        asset.source = 'Binance';
+      }
+    });
+
+    const needsQuote = list.filter((asset) => (
+      !asset.isNative && asset.contract
+      && (!(Number(asset.priceUsd) > 0) || !asset.symbol || asset.symbol === 'TOKEN')
+    ));
+    if (needsQuote.length) {
+      const quotes = await fetchWalletDexQuotes(needsQuote.map((asset) => asset.contract), config.dexscreener);
+      needsQuote.forEach((asset) => {
+        const quote = quotes[String(asset.contract || '').toLowerCase()];
+        if (!quote) return;
+        if (!asset.symbol || asset.symbol === 'TOKEN') asset.symbol = quote.symbol || asset.symbol;
+        if (!asset.name || asset.name === 'Token' || asset.name === 'Token SPL' || asset.name === asset.symbol) {
+          asset.name = quote.name || asset.name;
+        }
+        if (!asset.logo) asset.logo = quote.logo || '';
+        if (!(Number(asset.priceUsd) > 0)) asset.priceUsd = quote.price;
+        asset.source = asset.source ? `${asset.source} · DEX` : 'DEX Screener';
+      });
+    }
+
+    list.forEach((asset) => {
+      applyStablecoinPrice(asset);
+      if (asset.symbol === 'TOKEN') {
+        const fallback = String(asset.contract || '').replace(/[^A-Za-z0-9]/g, '');
+        asset.symbol = fallback ? fallback.slice(0, 6).toUpperCase() : 'TOKEN';
+      }
+      if (Number(asset.priceUsd) > 0) asset.valueUsd = asset.balance * asset.priceUsd;
+      asset.isDust = Boolean(asset.isSpam) || (Number.isFinite(asset.valueUsd) && asset.valueUsd < 0.01);
+    });
+
+    return list;
+  }
+
+  async function fetchMoralisTokenPage(url, apiKey) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 20000);
+    try {
+      const response = await fetch(url, {
+        headers: { accept: 'application/json', 'X-API-Key': apiKey },
+        cache: 'no-store',
+        credentials: 'omit',
+        signal: controller.signal
+      });
+      const text = await response.text();
+      if (!response.ok) {
+        throw new Error(`Moralis HTTP ${response.status}${text ? `: ${text.slice(0, 120)}` : ''}`);
+      }
+      const data = text ? JSON.parse(text) : null;
+      const rows = Array.isArray(data) ? data : (data && Array.isArray(data.result) ? data.result : []);
+      const cursor = response.headers.get('x-cursor')
+        || (data && !Array.isArray(data) ? (data.cursor || data.next_cursor || null) : null);
+      return { rows, cursor };
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  async function fetchEvmTokensMoralis(config, apiKey, address) {
+    const tokens = [];
+    let complete = true;
+    let cursor = null;
+    for (let page = 0; page < 5; page += 1) {
+      const params = new URLSearchParams({ chain: config.moralis, exclude_spam: 'false', limit: '100' });
+      if (cursor) params.set('cursor', cursor);
+      const url = `https://deep-index.moralis.io/api/v2.2/wallets/${encodeURIComponent(address)}/tokens?${params.toString()}`;
+      let payload;
+      try {
+        payload = await fetchMoralisTokenPage(url, apiKey);
+      } catch (error) {
+        if (page === 0) {
+          const raw = await fetchJSON(url, { headers: { 'X-API-Key': apiKey }, timeout: 20000, retries: 0 });
+          const rows = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.result) ? raw.result : []);
+          payload = { rows, cursor: raw && !Array.isArray(raw) ? (raw.cursor || raw.next_cursor || null) : null };
+        } else {
+          throw error;
+        }
+      }
+      const rows = Array.isArray(payload.rows) ? payload.rows : [];
+      rows.forEach((item) => {
+        if (!item) return;
+        const contract = String(item.token_address || item.address || '').toLowerCase();
+        const isNative = item.native_token === true
+          || !contract
+          || contract === '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+        if (isNative) return;
+        const decimals = Number.isFinite(Number(item.decimals)) ? Number(item.decimals) : 18;
+        let balance = Number(item.balance_formatted);
+        if (!Number.isFinite(balance)) {
+          try {
+            balance = item.balance != null ? formatUnits(item.balance, decimals) : 0;
+          } catch (error) {
+            balance = 0;
+          }
+        }
+        if (!(balance > 0)) return;
+        tokens.push(normalizeWalletAsset({
+          symbol: item.symbol,
+          name: item.name,
+          contract,
+          balance,
+          priceUsd: item.usd_price,
+          valueUsd: item.usd_value,
+          logo: item.logo || item.thumbnail || '',
+          isNative: false,
+          isSpam: Boolean(item.possible_spam),
+          explorerUrl: walletTokenExplorer(config, contract),
+          key: `contract:${contract}`,
+          source: 'Moralis'
+        }));
+      });
+      const nextCursor = payload.cursor || null;
+      if (!nextCursor || nextCursor === cursor) {
+        if (rows.length >= 100) complete = false;
+        break;
+      }
+      if (!rows.length) break;
+      if (page === 4) {
+        complete = false;
+        break;
+      }
+      cursor = nextCursor;
+    }
+    tokens.complete = complete;
+    return tokens;
+  }
+
+  async function fetchEvmTokensAlchemy(config, apiKey, address) {
+    const tokens = [];
+    let complete = true;
+    let pageKey = null;
+    for (let page = 0; page < 5; page += 1) {
+      const body = {
+        addresses: [{ address, networks: [config.alchemy] }],
+        withMetadata: true,
+        withPrices: true,
+        includeNativeTokens: true
+      };
+      if (pageKey) body.pageKey = pageKey;
+      const raw = await fetchJSON(`https://api.g.alchemy.com/data/v1/${encodeURIComponent(apiKey)}/assets/tokens/by-address`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        timeout: 20000,
+        retries: 0
+      });
+      const payload = raw && raw.data ? raw.data : raw;
+      const rows = payload && Array.isArray(payload.tokens) ? payload.tokens : [];
+      rows.forEach((item) => {
+        if (!item) return;
+        const contract = String(item.tokenAddress || item.contractAddress || '').toLowerCase();
+        const isNative = !contract || /^0x0{40}$/.test(contract);
+        if (isNative) return;
+        const metadata = item.tokenMetadata || {};
+        const decimals = Number.isFinite(Number(metadata.decimals)) ? Number(metadata.decimals) : 18;
+        let balance = 0;
+        if (item.tokenBalance != null) {
+          try {
+            balance = formatUnits(item.tokenBalance, decimals);
+          } catch (error) {
+            balance = 0;
+          }
+        }
+        if (!(balance > 0)) return;
+        let price = null;
+        if (Array.isArray(item.tokenPrices)) {
+          const usd = item.tokenPrices.find((entry) => String((entry && entry.currency) || '').toLowerCase() === 'usd');
+          price = toFiniteNumber(usd && usd.value);
+        }
+        tokens.push(normalizeWalletAsset({
+          symbol: metadata.symbol,
+          name: metadata.name,
+          contract,
+          balance,
+          priceUsd: price,
+          logo: metadata.logo || '',
+          isNative: false,
+          isSpam: false,
+          explorerUrl: walletTokenExplorer(config, contract),
+          key: `contract:${contract}`,
+          source: 'Alchemy'
+        }));
+      });
+      pageKey = payload && payload.pageKey ? payload.pageKey : null;
+      if (!pageKey || !rows.length) break;
+      if (page === 4) {
+        complete = false;
+        break;
+      }
+    }
+    tokens.complete = complete;
+    return tokens;
+  }
+
+  async function fetchEvmTokensBinplorer(config, address) {
+    if (!config.binplorer) return null;
+    const url = `${config.binplorer}/getAddressInfo/${encodeURIComponent(address)}?apiKey=freekey`;
+    const data = await fetchPublic(url, { timeout: 20000, cacheKey: `binplorer ${address}` });
+    if (!data || !Array.isArray(data.tokens)) throw new Error('Binplorer devolvió una respuesta inválida');
+    const tokens = [];
+    data.tokens.forEach((item) => {
+      const info = item && item.tokenInfo;
+      if (!info || !info.address) return;
+      const contract = String(info.address).toLowerCase();
+      const decimals = Number.isFinite(Number(info.decimals)) ? Number(info.decimals) : 18;
+      let balance = 0;
+      try {
+        balance = formatUnits(item.rawBalance != null ? item.rawBalance : item.balance, decimals);
+      } catch (error) {
+        balance = Number(item.balance) || 0;
+      }
+      if (!(balance > 0)) return;
+      const price = toFiniteNumber(info.price && info.price.rate);
+      tokens.push(normalizeWalletAsset({
+        symbol: info.symbol,
+        name: info.name,
+        contract,
+        balance,
+        priceUsd: price,
+        valueUsd: Number.isFinite(price) && price > 0 ? balance * price : null,
+        logo: info.image || info.logo || '',
+        isNative: false,
+        isSpam: false,
+        explorerUrl: walletTokenExplorer(config, contract),
+        key: `contract:${contract}`,
+        source: 'Binplorer'
+      }));
+    });
+    return { tokens, complete: data.tokens.length < 100 };
+  }
+
+  async function fetchEvmTokensBlockscout(config, address) {
+    if (!config.blockscout) return null;
+    const url = `${config.blockscout}/api/v2/addresses/${encodeURIComponent(address)}/token-balances`;
+    const data = await fetchPublic(url, { timeout: 15000, cacheKey: `blockscout ${config.label} ${address}` });
+    if (!Array.isArray(data)) throw new Error('Blockscout devolvió una respuesta inválida');
+    const tokens = [];
+    data.forEach((item) => {
+      const token = item && item.token;
+      if (!token || !token.address_hash) return;
+      const contract = String(token.address_hash).toLowerCase();
+      const decimals = Number.isFinite(Number(token.decimals)) ? Number(token.decimals) : 18;
+      let balance = 0;
+      try {
+        balance = formatUnits(item.value, decimals);
+      } catch (error) {
+        balance = 0;
+      }
+      if (!(balance > 0)) return;
+      const price = toFiniteNumber(token.exchange_rate);
+      const reputation = String(token.reputation || '').toLowerCase();
+      tokens.push(normalizeWalletAsset({
+        symbol: token.symbol,
+        name: token.name,
+        contract,
+        balance,
+        priceUsd: price,
+        valueUsd: Number.isFinite(price) && price > 0 ? balance * price : null,
+        logo: token.icon_url || '',
+        isNative: false,
+        isSpam: reputation === 'spam' || reputation === 'scam',
+        explorerUrl: walletTokenExplorer(config, contract),
+        key: `contract:${contract}`,
+        source: 'Blockscout'
+      }));
+    });
+    return tokens;
+  }
+
+  async function fetchEvmKeylessTokens(config, address) {
+    if (config.binplorer) {
+      const result = await fetchEvmTokensBinplorer(config, address);
+      return { tokens: result.tokens, complete: Boolean(result.complete), source: 'Binplorer' };
+    }
+    if (config.blockscout) {
+      const tokens = await fetchEvmTokensBlockscout(config, address);
+      return { tokens: tokens || [], complete: true, source: 'Blockscout' };
+    }
+    return null;
+  }
+
+  async function fetchEvmAssets(config, address) {
+    const indexer = readWalletIndexerConfig();
+    let nativeBalance = null;
+    let nativeError = null;
+    try {
+      const raw = await rpcRequestWithFallback(config, 'eth_getBalance', [address, 'latest']);
+      nativeBalance = formatUnits(raw, config.decimals || 18);
+    } catch (error) {
+      nativeError = error;
+    }
+
+    let tokens = [];
+    let tokensOk = false;
+    let note = '';
+    let keylessSource = '';
+
+    const applyKeyless = async () => {
+      try {
+        const fallback = await fetchEvmKeylessTokens(config, address);
+        if (!fallback) return false;
+        tokens = fallback.tokens;
+        tokensOk = fallback.complete;
+        keylessSource = fallback.source;
+        return true;
+      } catch (error) {
+        return false;
+      }
+    };
+
+    if (indexer.apiKey) {
+      try {
+        const list = indexer.provider === 'alchemy'
+          ? await fetchEvmTokensAlchemy(config, indexer.apiKey, address)
+          : await fetchEvmTokensMoralis(config, indexer.apiKey, address);
+        tokens = list;
+        tokensOk = list.complete !== false;
+        if (!tokensOk) {
+          note = `⚠️ El indexador devolvió la lista en varias páginas y no se pudo confirmar que esté completa (${list.length} tokens leídos). Se conserva la instantánea local para evitar falsos positivos de Whale Alert.`;
+        }
+      } catch (error) {
+        const providerName = indexer.provider === 'alchemy' ? 'Alchemy' : 'Moralis';
+        const usedKeyless = await applyKeyless();
+        if (usedKeyless) {
+          note = `⚠️ El indexador ${providerName} no respondió (${error.message || 'sin respuesta'}). Se usó ${keylessSource} público como respaldo. Revisa la clave en 🔑 API Indexador (EVM).`;
+        } else {
+          note = `⚠️ El indexador ${providerName} no respondió (${error.message || 'sin respuesta'}). Se muestra el saldo nativo por RPC público. Revisa la clave en 🔑 API Indexador (EVM).`;
+        }
+      }
+    } else {
+      const usedKeyless = await applyKeyless();
+      if (!usedKeyless) {
+        note = '🟡 Esta red EVM no tiene indexador público sin clave. Configura una clave gratuita en 🔑 API Indexador (EVM) para descubrir todos los tokens.';
+      } else if (keylessSource === 'Binplorer') {
+        note = tokensOk
+          ? '🟡 Indexador no configurado: tokens BEP-20 descubiertos con Binplorer público. Configura una clave gratuita en 🔑 API Indexador (EVM) para cobertura total y detección de spam.'
+          : '🟡 Indexador no configurado: Binplorer devolvió 100 tokens (límite del servicio público); puede haber más. Configura una clave gratuita en 🔑 API Indexador (EVM) para verlos todos.';
+      } else {
+        note = '🟡 Indexador no configurado: tokens descubiertos con Blockscout público. Configura una clave gratuita en 🔑 API Indexador (EVM) para cobertura total.';
+      }
+    }
+
+    if (nativeBalance == null && !tokens.length) {
+      throw new Error(nativeError && nativeError.message ? nativeError.message : 'RPC EVM no disponible');
+    }
+
+    const assets = [];
+    if (nativeBalance != null) assets.push(makeNativeWalletAsset(config, address, nativeBalance, tokensOk ? 'RPC + indexador' : 'RPC público'));
+    assets.push(...tokens);
+    return { assets, ok: tokensOk, note };
+  }
+
+  async function fetchSolanaTokenAccounts(config, address, programId) {
+    const params = [address, { programId }, { encoding: 'jsonParsed', commitment: 'confirmed' }];
+    try {
+      return await rpcRequestWithFallback(config, 'getTokenAccountsByOwner', params);
+    } catch (error) {
+      await walletSleep(700);
+      const fallback = (config.rpcFallbacks && config.rpcFallbacks[0]) || config.rpc;
+      const retryConfig = {
+        rpc: fallback,
+        rpcFallbacks: [config.rpc, ...(config.rpcFallbacks || []).slice(1)]
+      };
+      return rpcRequestWithFallback(retryConfig, 'getTokenAccountsByOwner', params);
+    }
+  }
+
+  async function fetchSolanaAssets(config, address) {
+    const splProgram = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+    const token2022Program = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+    const [nativeResult, splResult, t22Result] = await Promise.allSettled([
+      rpcRequestWithFallback(config, 'getBalance', [address]),
+      fetchSolanaTokenAccounts(config, address, splProgram),
+      fetchSolanaTokenAccounts(config, address, token2022Program)
+    ]);
+
+    const assets = [];
+    let nativeBalance = null;
+    if (nativeResult.status === 'fulfilled' && nativeResult.value && nativeResult.value.value != null) {
+      nativeBalance = formatUnits(nativeResult.value.value, config.decimals);
+    }
+
+    const accounts = [];
+    [splResult, t22Result].forEach((result) => {
+      if (result.status === 'fulfilled' && result.value && Array.isArray(result.value.value)) {
+        accounts.push(...result.value.value);
+      }
+    });
+    const tokensOk = splResult.status === 'fulfilled' && t22Result.status === 'fulfilled';
+
+    const byMint = new Map();
+    accounts.forEach((account) => {
+      const parsed = account && account.account && account.account.data && account.account.data.parsed;
+      const info = parsed && parsed.info;
+      if (!info || !info.mint) return;
+      const decimals = Math.max(0, Number(info.tokenAmount && info.tokenAmount.decimals) || 0);
+      const uiAmount = Number(info.tokenAmount && info.tokenAmount.uiAmount);
+      const rawAmount = Number(info.tokenAmount && info.tokenAmount.amount);
+      const amount = Number.isFinite(uiAmount)
+        ? uiAmount
+        : (Number.isFinite(rawAmount) ? rawAmount / Math.pow(10, decimals) : 0);
+      if (!(amount > 0)) return;
+      const previous = byMint.get(info.mint) || { mint: info.mint, amount: 0 };
+      previous.amount += amount;
+      byMint.set(info.mint, previous);
+    });
+
+    byMint.forEach((item) => {
+      assets.push(normalizeWalletAsset({
+        symbol: '',
+        name: 'Token SPL',
+        contract: item.mint,
+        balance: item.amount,
+        priceUsd: null,
+        isNative: false,
+        isSpam: false,
+        explorerUrl: `https://solscan.io/token/${item.mint}`,
+        key: `mint:${item.mint}`,
+        source: 'Solana RPC'
+      }));
+    });
+
+    if (nativeBalance == null) {
+      if (!tokensOk) throw new Error('Solana RPC no respondió para esta dirección');
+    } else {
+      assets.unshift(makeNativeWalletAsset(config, address, nativeBalance, 'Solana RPC'));
+    }
+
+    return {
+      assets,
+      ok: tokensOk,
+      note: tokensOk ? '' : '⚠️ Un grupo de tokens SPL/Token-2022 no respondió en esta lectura; vuelve a actualizar para completar la lista. Sin lista completa no se disparan alertas de saldo.'
+    };
+  }
+
+  function normalizeSuiCoinType(coinType) {
+    const value = String(coinType || '').trim();
+    const match = value.match(/^0x([0-9a-fA-F]+)::(.+)$/);
+    if (!match) return value;
+    const packageId = match[1].replace(/^0+/, '') || '0';
+    return `0x${packageId.toLowerCase()}::${match[2]}`;
+  }
+
+  async function fetchSuiBalancesGraphQL(address) {
+    const url = 'https://graphql.mainnet.sui.io/graphql';
+    const query = 'query($address:SuiAddress!, $after:String) { address(address:$address) { balances(first:50, after:$after) { nodes { coinType { repr } totalBalance } pageInfo { hasNextPage endCursor } } } }';
+    const balances = [];
+    let after = null;
+    for (let page = 0; page < 6; page += 1) {
+      const data = await fetchJSON(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ query, variables: { address, after } }),
+        timeout: 20000,
+        retries: 0
+      });
+      if (data && Array.isArray(data.errors) && data.errors.length) {
+        throw new Error(data.errors[0].message || 'Sui GraphQL error');
+      }
+      const connection = data && data.data && data.data.address && data.data.address.balances;
+      const nodes = connection && Array.isArray(connection.nodes) ? connection.nodes : [];
+      nodes.forEach((node) => {
+        if (!node || !node.coinType || !node.coinType.repr) return;
+        balances.push({ coinType: node.coinType.repr, totalBalance: node.totalBalance });
+      });
+      if (!connection || !connection.pageInfo || !connection.pageInfo.hasNextPage) break;
+      after = connection.pageInfo.endCursor;
+      if (!after) break;
+    }
+    return balances;
+  }
+
+  async function fetchSuiCoinMetadataGraphQL(coinType) {
+    const query = 'query($coinType:String!) { coinMetadata(coinType:$coinType) { decimals symbol name iconUrl } }';
+    const data = await fetchJSON('https://graphql.mainnet.sui.io/graphql', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query, variables: { coinType } }),
+      timeout: 15000,
+      retries: 0
+    });
+    if (data && Array.isArray(data.errors) && data.errors.length) {
+      throw new Error(data.errors[0].message || 'Sui GraphQL metadata error');
+    }
+    const metadata = data && data.data && data.data.coinMetadata;
+    if (!metadata) throw new Error('Sin metadata Sui');
+    return metadata;
+  }
+
+  async function fetchSuiAssets(config, address) {
+    let balances = null;
+    let viaGraphQL = false;
+    try {
+      balances = await fetchSuiBalancesGraphQL(address);
+      viaGraphQL = true;
+    } catch (error) {
+      balances = null;
+    }
+    if (!balances) {
+      try {
+        const raw = await rpcRequestWithFallback(config, 'suix_getAllBalances', [address]);
+        if (Array.isArray(raw)) balances = raw;
+      } catch (error) {
+        balances = null;
+      }
+    }
+    if (!balances) throw new Error('Sui RPC/GraphQL no respondió para esta dirección');
+    if (!Array.isArray(balances)) throw new Error('Sui devolvió una respuesta inválida');
+
+    const nativeEntry = balances.find((entry) => (
+      entry && normalizeSuiCoinType(entry.coinType) === '0x2::sui::SUI'
+    )) || null;
+    let nativeBalance = 0;
+    try {
+      nativeBalance = nativeEntry ? formatUnits(nativeEntry.totalBalance, config.decimals) : 0;
+    } catch (error) {
+      nativeBalance = 0;
+    }
+    const assets = [makeNativeWalletAsset(config, address, nativeBalance, viaGraphQL ? 'Sui GraphQL' : 'Sui RPC')];
+
+    const others = balances.filter((entry) => (
+      entry && entry.coinType
+      && normalizeSuiCoinType(entry.coinType) !== '0x2::sui::SUI'
+      && Number(entry.totalBalance) > 0
+    )).slice(0, 200);
+
+    const metadataGetter = viaGraphQL
+      ? fetchSuiCoinMetadataGraphQL
+      : (coinType) => rpcRequestWithFallback(config, 'suix_getCoinMetadata', [coinType]);
+
+    let metadataMisses = 0;
+    for (let index = 0; index < others.length; index += 25) {
+      const chunk = others.slice(index, index + 25);
+      const results = await Promise.allSettled(chunk.map((entry) => metadataGetter(entry.coinType)));
+      results.forEach((result, position) => {
+        const entry = chunk[position];
+        const metadata = result.status === 'fulfilled' ? result.value : null;
+        if (result.status !== 'fulfilled') metadataMisses += 1;
+        const decimals = metadata && Number.isFinite(Number(metadata.decimals)) ? Number(metadata.decimals) : 9;
+        let amount = 0;
+        try {
+          amount = formatUnits(entry.totalBalance, decimals);
+        } catch (error) {
+          amount = 0;
+        }
+        if (!(amount > 0)) return;
+        const segments = String(entry.coinType).split('::');
+        const fallbackSymbol = segments[segments.length - 1] || 'TOKEN';
+        const symbol = (metadata && metadata.symbol) || fallbackSymbol;
+        assets.push(normalizeWalletAsset({
+          symbol,
+          name: (metadata && metadata.name) || symbol,
+          contract: entry.coinType,
+          balance: amount,
+          priceUsd: null,
+          logo: (metadata && (metadata.iconUrl || metadata.logo)) || '',
+          isNative: false,
+          isSpam: false,
+          explorerUrl: `https://suiscan.xyz/mainnet/coin/${entry.coinType}`,
+          key: `coin:${entry.coinType}`,
+          source: viaGraphQL ? 'Sui GraphQL' : 'Sui RPC'
+        }));
+      });
+      if (index + 25 < others.length) await walletSleep(90);
+    }
+
+    return {
+      assets,
+      ok: true,
+      note: metadataMisses
+        ? `${metadataMisses} token(s) Sui sin metadata; se calculó el saldo con 9 decimales por defecto.`
+        : ''
+    };
+  }
+
+  function decodeXrplCurrency(currency) {
+    const value = String(currency || '').trim();
+    if (!/^[A-Fa-f0-9]{40}$/.test(value)) return value;
+    let text = '';
+    for (let index = 0; index < value.length; index += 2) {
+      const code = parseInt(value.slice(index, index + 2), 16);
+      if (Number.isFinite(code) && code > 0) text += String.fromCharCode(code);
+    }
+    return text.trim() || value;
+  }
+
+  async function xrplRequestWithFallback(config, method, params) {
+    const endpoints = [config.rpc, ...(config.rpcFallbacks || [])].filter(Boolean);
+    let lastError = null;
+    for (const endpoint of endpoints) {
+      try {
+        const data = await fetchJSON(endpoint, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ method, params: [params] }),
+          timeout: 15000,
+          retries: 0
+        });
+        if (data && data.result && data.result.error) {
+          throw new Error(data.result.error_message || data.result.error);
+        }
+        if (!data || !data.result) throw new Error('XRPL sin resultado');
+        return data.result;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError || new Error('XRPL RPC no disponible');
+  }
+
+  async function fetchXrpAssets(config, address) {
+    const info = await xrplRequestWithFallback(config, 'account_info', {
+      account: address,
+      ledger_index: 'validated',
+      strict: true
+    });
+    const drops = info && info.account_data ? info.account_data.Balance : null;
+    if (drops == null) throw new Error('XRPL no devolvió el saldo de la cuenta');
+
+    const assets = [makeNativeWalletAsset(config, address, formatUnits(drops, config.decimals), 'XRPL')];
+    const lines = [];
+    let tokensOk = true;
+    try {
+      let marker = null;
+      for (let page = 0; page < 3; page += 1) {
+        const params = { account: address, ledger_index: 'validated', limit: 400 };
+        if (marker) params.marker = marker;
+        const result = await xrplRequestWithFallback(config, 'account_lines', params);
+        const chunk = result && Array.isArray(result.lines) ? result.lines : [];
+        lines.push(...chunk);
+        marker = result && result.marker ? result.marker : null;
+        if (!marker || !chunk.length) break;
+      }
+    } catch (error) {
+      tokensOk = false;
+    }
+
+    lines.forEach((line) => {
+      if (!line) return;
+      const balance = Number(line.balance);
+      if (!Number.isFinite(balance) || balance <= 0) return;
+      const issuer = String(line.account || '');
+      const symbol = decodeXrplCurrency(line.currency);
+      assets.push(normalizeWalletAsset({
+        symbol,
+        name: symbol,
+        contract: issuer,
+        balance,
+        priceUsd: null,
+        isNative: false,
+        isSpam: false,
+        explorerUrl: issuer ? `https://xrpscan.com/account/${issuer}` : `${config.explorer}${encodeURIComponent(address)}`,
+        key: `line:${issuer}:${line.currency}`,
+        source: 'XRPL Trustline'
+      }));
+    });
+
+    return {
+      assets,
+      ok: tokensOk,
+      note: tokensOk ? '' : '⚠️ XRPL no devolvió las Trustlines; se muestra solo el saldo nativo XRP.'
+    };
+  }
+
+  async function fetchBitcoinAssets(config, address) {
+    const endpoints = [config.rpc, ...(config.rpcFallbacks || [])]
+      .filter(Boolean)
+      .map((base) => `${base}${encodeURIComponent(address)}`);
+    let data = null;
+    let lastError = null;
+    for (const url of endpoints) {
+      try {
+        data = await fetchJSON(url, { timeout: 15000, retries: 0 });
+        break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!data || !data.chain_stats) {
+      throw new Error(lastError && lastError.message ? lastError.message : 'Mempool no devolvió chain_stats');
+    }
+
+    const funded = Number(data.chain_stats.funded_txo_sum) || 0;
+    const spent = Number(data.chain_stats.spent_txo_sum) || 0;
+    const confirmed = funded - spent;
+    const mempoolFunded = Number(data.mempool_stats && data.mempool_stats.funded_txo_sum) || 0;
+    const mempoolSpent = Number(data.mempool_stats && data.mempool_stats.spent_txo_sum) || 0;
+    const unconfirmed = mempoolFunded - mempoolSpent;
+    const asset = makeNativeWalletAsset(config, address, (confirmed + unconfirmed) / 1e8, 'Mempool');
+    asset.unconfirmed = unconfirmed / 1e8;
+    return { assets: [asset], ok: true, note: '' };
+  }
+
+  async function fetchWalletAssets(network, address) {
+    const config = WALLET_CHAINS[network];
+    if (!config) throw new Error('Red no soportada');
+    if (config.type === 'evm') return fetchEvmAssets(config, address);
+    if (config.type === 'solana') return fetchSolanaAssets(config, address);
+    if (config.type === 'sui') return fetchSuiAssets(config, address);
+    if (config.type === 'xrp') return fetchXrpAssets(config, address);
+    if (config.type === 'btc') return fetchBitcoinAssets(config, address);
+    throw new Error('Tipo de red no implementado');
   }
 
   async function fetchWalletPrice(symbol, coingeckoId) {
@@ -6467,47 +7535,115 @@
     return formatNumber(value, digits);
   }
 
+  function walletAssetMatches(asset, query) {
+    if (!query) return true;
+    const haystack = `${asset.symbol || ''} ${asset.name || ''} ${asset.contract || ''}`.toLowerCase();
+    return haystack.includes(query);
+  }
+
+  function walletAssetVisible(asset, hideDust) {
+    if (!hideDust) return true;
+    if (asset.isSpam) return false;
+    return !(Number.isFinite(asset.valueUsd) && asset.valueUsd < 0.01);
+  }
+
+  function walletAssetIdentityCell(asset) {
+    const initials = String(asset.symbol || '?').replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '?';
+    const flags = `${asset.isNative ? '<span class="wallet-asset-flag native">NATIVO</span>' : ''}${asset.isSpam ? '<span class="wallet-asset-flag" title="Marcado como spam por el indexador">SPAM</span>' : ''}`;
+    const logo = asset.logo
+      ? `<img class="wallet-asset-logo" src="${escapeHtml(asset.logo)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">`
+      : `<span class="wallet-asset-logo is-fallback">${escapeHtml(initials)}</span>`;
+    return `<div class="wallet-asset-cell">${logo}<div class="wallet-token-symbol"><strong>${escapeHtml(asset.symbol || 'TOKEN')}${flags}</strong><span title="${escapeHtml(asset.name || '')}">${escapeHtml(asset.name || '')}</span></div></div>`;
+  }
+
+  function walletAssetContractCell(asset) {
+    if (!asset.contract) return '<span style="color:#6b7280;">—</span>';
+    return `<button type="button" class="wallet-contract-copy" data-copy-contract="${escapeHtml(asset.contract)}" title="Copiar ${escapeHtml(asset.contract)}">${escapeHtml(shortAddress(asset.contract))}</button>`;
+  }
+
   function renderWalletTokenPortfolio(wallet) {
     const body = byId('wallet-token-body');
-    if (!body) return;
-    const tokens = Array.isArray(wallet.tokens) ? wallet.tokens : [];
-    const tokensUsd = tokens.reduce((sum, token) => sum + (Number.isFinite(token.usd) ? token.usd : 0), 0);
-    const tokenChanges = wallet.tokenChanges && typeof wallet.tokenChanges === 'object' ? wallet.tokenChanges : {};
+    if (!body || !wallet) return;
+    const config = WALLET_CHAINS[wallet.network] || {};
+    const assets = Array.isArray(wallet.assets) ? wallet.assets : [];
+    const totalUsd = assets.reduce((sum, asset) => sum + (Number.isFinite(asset.valueUsd) ? asset.valueUsd : 0), 0);
+    const walletId = wallet.id || `${wallet.network}:${wallet.address}`;
 
-    setText('wallet-token-summary', tokens.length
-      ? `${tokens.length} token${tokens.length === 1 ? '' : 's'} internos · ${formatUsd(tokensUsd)} en tokens`
-      : 'Sin tokens internos con saldo');
-    setText('wallet-token-count', `${tokens.length} token${tokens.length === 1 ? '' : 's'}`);
-    setText('wallet-token-usd', formatUsd(tokensUsd));
-    setText('wallet-token-status', wallet.tokensAvailable === false
-      ? 'No se pudieron leer los tokens internos en esta consulta. Se conserva la última instantánea para evitar falsos positivos.'
-      : 'La lectura compara cada saldo con la instantánea local y dispara 🚨 Whale Alert cuando detecta un cambio.');
+    if (walletAssetView.walletId !== walletId) {
+      walletAssetView.walletId = walletId;
+      walletAssetView.search = '';
+      const searchInput = byId('wallet-token-search');
+      if (searchInput) searchInput.value = '';
+    }
 
-    if (!tokens.length) {
-      body.innerHTML = '<tr class="placeholder-row"><td colspan="5"><div class="table-empty compact"><span class="empty-icon"><i data-lucide="coins"></i></span><div><strong>Sin tokens internos</strong><span>La wallet no tiene tokens compatibles con saldo o la red solo expone el saldo nativo.</span></div></div></td></tr>';
+    const query = walletAssetView.search;
+    const hideDust = walletAssetView.hideDust;
+    const sorted = assets.slice().sort((a, b) => {
+      const valueA = Number.isFinite(a.valueUsd) ? a.valueUsd : -1;
+      const valueB = Number.isFinite(b.valueUsd) ? b.valueUsd : -1;
+      if (valueB !== valueA) return valueB - valueA;
+      return (b.balance || 0) - (a.balance || 0);
+    });
+    const visible = sorted.filter((asset) => walletAssetMatches(asset, query) && walletAssetVisible(asset, hideDust));
+
+    setText('wallet-token-summary', `${config.label || wallet.chainName || 'Red'} · ${assets.length} activo${assets.length === 1 ? '' : 's'} detectado${assets.length === 1 ? '' : 's'}`);
+    setText('wallet-token-chain', totalUsd > 0
+      ? `${formatUsd(totalUsd)} estimados en esta wallet`
+      : 'Sin valoración de mercado disponible para estos activos');
+    setText('wallet-token-count', `${assets.length} activo${assets.length === 1 ? '' : 's'}`);
+    setText('wallet-token-usd', formatUsd(totalUsd));
+
+    const explorer = byId('wallet-token-explorer');
+    if (explorer) {
+      explorer.href = wallet.explorerUrl || `${config.explorer || ''}${encodeURIComponent(wallet.address || '')}`;
+      explorer.title = `Abrir ${wallet.address || ''} en el explorador de ${config.label || 'la red'}`;
+    }
+
+    const indexer = readWalletIndexerConfig();
+    let status;
+    if (wallet.assetsNote) {
+      status = wallet.assetsNote;
+    } else if (config.type === 'evm' && indexer.apiKey) {
+      status = `🟢 EVM Full Index activo (${indexer.provider === 'alchemy' ? 'Alchemy' : 'Moralis'}). Tokens ERC-20 descubiertos dinámicamente.`;
+    } else if (config.type === 'evm') {
+      status = '🟡 EVM sin clave: saldo nativo vía RPC público. Configura el indexador para ver todos los ERC-20.';
+    } else {
+      status = '🟢 Descubrimiento dinámico sin API key · precios nativos Binance y tokens vía DEX Screener.';
+    }
+    setText('wallet-token-status', `${status} Cada saldo se compara con la instantánea local y dispara 🚨 Whale Alert cuando cambia.`);
+
+    if (!assets.length) {
+      body.innerHTML = '<tr class="placeholder-row"><td colspan="7"><div class="table-empty compact"><span class="empty-icon"><i data-lucide="coins"></i></span><div><strong>Sin activos detectados</strong><span>La wallet no tiene saldo ni tokens en esta red, o el RPC no devolvió datos.</span></div></div></td></tr>';
       refreshIcons();
       return;
     }
 
-    body.innerHTML = tokens.map((token) => {
-      const delta = Number(tokenChanges[token.key] || 0);
-      const changeClass = delta > 0 ? 'up' : delta < 0 ? 'down' : 'neutral';
-      const changeLabel = Math.abs(delta) > 1e-9
-        ? `${delta > 0 ? '+' : ''}${formatWalletTokenAmount(delta)}`
-        : '—';
-      const priceLabel = Number.isFinite(token.price) ? formatPrice(token.price) : '—';
-      const usdLabel = Number.isFinite(token.usd) ? formatUsd(token.usd) : '—';
+    if (!visible.length) {
+      body.innerHTML = `<tr class="placeholder-row"><td colspan="7"><div class="table-empty compact"><span class="empty-icon"><i data-lucide="search"></i></span><div><strong>Ningún activo coincide</strong><span>${hideDust ? 'El filtro de polvo/spam está activo. ' : ''}Prueba con otro nombre, ticker o contrato.</span></div></div></td></tr>`;
+      refreshIcons();
+      return;
+    }
+
+    body.innerHTML = visible.map((asset, index) => {
+      const unconfirmed = Number.isFinite(asset.unconfirmed) && asset.unconfirmed > 0
+        ? `<small class="wallet-asset-sub">+${escapeHtml(formatWalletTokenAmount(asset.unconfirmed))} sin confirmar</small>`
+        : '';
+      const priceLabel = Number.isFinite(asset.priceUsd) && asset.priceUsd > 0
+        ? escapeHtml(formatPrice(asset.priceUsd))
+        : '<span style="color:#6b7280;">—</span>';
+      const usdLabel = Number.isFinite(asset.valueUsd)
+        ? escapeHtml(formatUsd(asset.valueUsd))
+        : '<span style="color:#6b7280;">—</span>';
+      const weight = totalUsd > 0 && Number.isFinite(asset.valueUsd) ? (asset.valueUsd / totalUsd) * 100 : null;
+      const weightWidth = Math.min(100, Math.max(0, weight || 0));
       return `<tr>
-        <td>
-          <div class="wallet-token-symbol">
-            <strong>${escapeHtml(token.symbol || 'TOKEN')}</strong>
-            <span title="${escapeHtml(token.address || '')}">${escapeHtml(shortAddress(token.address || ''))}</span>
-          </div>
-        </td>
-        <td>${escapeHtml(formatWalletTokenAmount(token.amount))}</td>
-        <td>${escapeHtml(priceLabel)}</td>
-        <td>${escapeHtml(usdLabel)}</td>
-        <td><span class="wallet-token-change ${changeClass}">${escapeHtml(changeLabel)}</span></td>
+        <td style="color:#6b7280;">${index + 1}</td>
+        <td>${walletAssetIdentityCell(asset)}</td>
+        <td>${walletAssetContractCell(asset)}</td>
+        <td class="wallet-asset-amount">${escapeHtml(formatWalletTokenAmount(asset.balance))}${unconfirmed}</td>
+        <td>${priceLabel}</td>
+        <td><strong style="color:#e5e7eb;">${usdLabel}</strong></td>
+        <td><div class="wallet-asset-weight"><div class="wallet-asset-weight-bar"><i style="width:${weightWidth.toFixed(1)}%"></i></div><span>${weight == null ? '—' : `${weight.toFixed(1)}%`}</span></div></td>
       </tr>`;
     }).join('');
     refreshIcons();
@@ -6709,9 +7845,10 @@
       const totalValue = Number.isFinite(wallet.totalUsd) ? wallet.totalUsd : wallet.usd;
       const usd = wallet.error ? '—' : formatUsd(totalValue);
       const tokenCount = Array.isArray(wallet.tokens) ? wallet.tokens.length : 0;
+      const assetCount = Array.isArray(wallet.assets) && wallet.assets.length ? wallet.assets.length : tokenCount;
       const valueTitle = wallet.error
         ? escapeHtml(wallet.error)
-        : `Nativo ${formatUsd(wallet.usd)} · Tokens ${formatUsd(wallet.tokensUsd)} · ${tokenCount} token(s)`;
+        : `Nativo ${formatUsd(wallet.usd)} · Tokens ${formatUsd(wallet.tokensUsd)} · ${assetCount} activo(s)`;
       return `<tr data-wallet-id="${escapeHtml(wallet.id)}">
         <td>
           <div class="wallet-row-name"><div><strong>${escapeHtml(wallet.alias || 'Wallet')}</strong><small>${escapeHtml(config.label || wallet.chainName || '')}</small></div></div>
@@ -6719,7 +7856,7 @@
         <td><span class="wallet-chain-badge" title="${escapeHtml(config.label || '')}">${escapeHtml(config.nativeSymbol || wallet.symbol || '—')}</span></td>
         <td><button class="address-copy" type="button" data-wallet-action="load" title="Cargar en el formulario">${escapeHtml(shortAddress(wallet.address))}</button></td>
         <td><span class="wallet-row-balance" title="${wallet.error ? escapeHtml(wallet.error) : 'Saldo nativo'}">${escapeHtml(balance)} ${escapeHtml(wallet.symbol || config.nativeSymbol || '')}</span></td>
-        <td><span class="wallet-row-usd" title="${valueTitle}">${escapeHtml(usd)}</span>${tokenCount ? `<small class="futures-subvalue">${tokenCount} token(s)</small>` : ''}</td>
+        <td><span class="wallet-row-usd" title="${valueTitle}">${escapeHtml(usd)}</span>${assetCount ? `<small class="futures-subvalue">${assetCount} activo(s)</small>` : ''}</td>
         <td>
           <div class="wallet-row-actions">
             <button class="icon-button small" type="button" data-wallet-action="refresh" aria-label="Actualizar wallet" title="Actualizar wallet"><i data-lucide="refresh-ccw"></i></button>

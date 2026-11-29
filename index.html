@@ -37,7 +37,7 @@
       }
     };
   </script>
-  <link rel="stylesheet" href="styles.css?v=ca495f98079">
+  <link rel="stylesheet" href="styles.css?v=cf32251f55e">
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js" defer></script>
 </head>
 <body>
@@ -988,7 +988,11 @@
                     <h3>Consulta cualquier wallet</h3>
                     <p>Introduce una dirección pública. Nunca introduzcas claves privadas ni frases semilla.</p>
                   </div>
-                  <div class="card-header-meta">
+                  <div class="card-header-meta wallet-indexer-bar">
+                    <button class="text-button wallet-indexer-open" type="button" id="wallet-indexer-btn" title="Configurar el indexador de tokens EVM">
+                      <i data-lucide="key-round"></i> 🔑 API Indexador (EVM)
+                    </button>
+                    <span class="wallet-indexer-status" id="wallet-indexer-status">🟡 Configura clave gratis para tokens EVM</span>
                     <span class="access-badge auto"><span class="access-dot"></span>API RPC directa</span>
                     <span class="badge badge-green"><i data-lucide="shield-check"></i> Solo lectura</span>
                   </div>
@@ -1105,28 +1109,75 @@
                   <div class="wallet-token-portfolio" id="wallet-token-portfolio">
                     <div class="wallet-token-head">
                       <div>
-                        <span class="micro-label">Tokens internos de la wallet</span>
-                        <strong id="wallet-token-summary">Sin tokens detectados</strong>
+                        <span class="micro-label">Activos detectados en la red</span>
+                        <strong id="wallet-token-summary">Sin activos detectados</strong>
+                        <span class="wallet-token-chainline" id="wallet-token-chain">Red sin consultar</span>
                       </div>
                       <div class="wallet-token-head-meta">
-                        <span class="badge badge-neutral" id="wallet-token-count">0 tokens</span>
+                        <span class="badge badge-neutral" id="wallet-token-count">0 activos</span>
                         <span class="badge badge-blue" id="wallet-token-usd">$0.00</span>
+                        <a class="badge badge-neutral wallet-token-explorer" id="wallet-token-explorer" href="#" target="_blank" rel="noopener noreferrer">Ver en Explorador ↗</a>
                       </div>
+                    </div>
+                    <div class="wallet-token-controls">
+                      <label class="wallet-token-search" for="wallet-token-search">
+                        <i data-lucide="search"></i>
+                        <input id="wallet-token-search" type="search" placeholder="Buscar por nombre, ticker o contrato" autocomplete="off" spellcheck="false">
+                      </label>
+                      <label class="wallet-token-toggle" for="wallet-token-hide-dust">
+                        <input type="checkbox" id="wallet-token-hide-dust">
+                        <span>🧹 Ocultar polvo/spam (valor &lt; $0.01 o spam)</span>
+                      </label>
                     </div>
                     <div class="table-wrap wallet-token-table-wrap">
                       <table class="data-table wallet-token-table">
                         <thead>
-                          <tr><th>Token</th><th>Balance</th><th>Precio</th><th>Valor USD</th><th>Cambio</th></tr>
+                          <tr><th>#</th><th>Activo</th><th>Contrato</th><th>Cantidad</th><th>Precio</th><th>Valor USD</th><th>Peso</th></tr>
                         </thead>
                         <tbody id="wallet-token-body">
-                          <tr class="placeholder-row"><td colspan="5"><div class="table-empty compact"><span class="empty-icon"><i data-lucide="coins"></i></span><div><strong>Sin tokens internos</strong><span>Consulta una wallet para leer sus tokens SPL, Sui o stablecoins EVM.</span></div></div></td></tr>
+                          <tr class="placeholder-row"><td colspan="7"><div class="table-empty compact"><span class="empty-icon"><i data-lucide="coins"></i></span><div><strong>Sin activos detectados</strong><span>Consulta una wallet para descubrir todos sus tokens en las 8 redes.</span></div></div></td></tr>
                         </tbody>
                       </table>
                     </div>
-                    <div class="wallet-token-status" id="wallet-token-status">La lectura incluye tokens internos y compara el saldo con la última instantánea guardada.</div>
+                    <div class="wallet-token-status" id="wallet-token-status">El motor descubre tokens nativos, SPL, Sui, Trustlines XRP y ERC-20 sin listas fijas.</div>
                   </div>
                 </div>
               </article>
+
+              <div class="wallet-indexer-modal" id="wallet-indexer-modal" hidden>
+                <div class="wallet-indexer-backdrop" data-wallet-indexer-close></div>
+                <div class="wallet-indexer-dialog" role="dialog" aria-modal="true" aria-labelledby="wallet-indexer-title">
+                  <header class="wallet-indexer-dialog-head">
+                    <div>
+                      <span class="micro-label">Panel 01 · Indexador EVM</span>
+                      <h4 id="wallet-indexer-title">🔑 API Indexador (EVM)</h4>
+                    </div>
+                    <button class="icon-button small" type="button" data-wallet-indexer-close aria-label="Cerrar"><i data-lucide="x"></i></button>
+                  </header>
+                  <p class="wallet-indexer-copy">Activa el descubrimiento completo de tokens ERC-20 en Ethereum, BNB Chain, Base y Arbitrum. La clave se guarda <strong>solo en este navegador</strong> (localStorage) y nunca se publica en GitHub.</p>
+                  <div class="wallet-indexer-field">
+                    <label for="wallet-indexer-provider">Proveedor</label>
+                    <select id="wallet-indexer-provider">
+                      <option value="moralis">Moralis (recomendado)</option>
+                      <option value="alchemy">Alchemy</option>
+                    </select>
+                  </div>
+                  <div class="wallet-indexer-field">
+                    <label for="wallet-indexer-key">API Key gratuita</label>
+                    <input id="wallet-indexer-key" type="password" placeholder="Pega aquí tu API key" autocomplete="off" spellcheck="false">
+                  </div>
+                  <div class="wallet-indexer-links">
+                    <a href="https://admin.moralis.com/" target="_blank" rel="noopener noreferrer">Obtener key de Moralis ↗</a>
+                    <a href="https://dashboard.alchemy.com/" target="_blank" rel="noopener noreferrer">Obtener key de Alchemy ↗</a>
+                  </div>
+                  <div class="wallet-indexer-actions">
+                    <button class="btn btn-primary btn-sm" type="button" id="wallet-indexer-save"><i data-lucide="save"></i> Guardar clave</button>
+                    <button class="btn btn-secondary btn-sm" type="button" id="wallet-indexer-clear"><i data-lucide="trash-2"></i> Borrar</button>
+                    <span class="wallet-indexer-feedback" id="wallet-indexer-feedback"></span>
+                  </div>
+                  <p class="wallet-indexer-hint">Solana, Sui, XRP Ledger y Bitcoin funcionan sin clave. EVM sin clave muestra el saldo nativo por RPC público.</p>
+                </div>
+              </div>
 
               <article class="card watched-card">
                 <header class="card-header">
@@ -3265,8 +3316,8 @@
       if (window.lucide) window.lucide.createIcons();
     });
   </script>
-  <script src="app.js?v=ca495f98079" defer></script>
-  <script src="alerts-module.js?v=ca495f98079" defer></script>
-  <script src="smc-modules.js?v=ca495f98079" defer></script>
+  <script src="app.js?v=cf32251f55e" defer></script>
+  <script src="alerts-module.js?v=cf32251f55e" defer></script>
+  <script src="smc-modules.js?v=cf32251f55e" defer></script>
 </body>
 </html>
