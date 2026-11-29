@@ -27217,3 +27217,889 @@
         })
     });
 })();
+
+// ============================================================================
+// PANEL 7 · DIARIO DE TRADING & ARCHIVO DE AUTOPSIAS
+// Extensión auto-inyectable del modal #panel7-golden-rules-modal.
+// No modifica las pestañas existentes: añade una pestaña nueva y su panel.
+// Persistencia: localStorage · crypto_panel7_journal_v1
+// ============================================================================
+(function initPanel7JournalExtension() {
+    'use strict';
+
+    const KEY = 'crypto_panel7_journal_v1';
+    const MODAL_ID = 'panel7-golden-rules-modal';
+    const TAB_ID = 'p7j-tab';
+    const PANE_ID = 'p7j-pane';
+    const STYLE_ID = 'panel7-journal-style';
+
+    if (document.getElementById(TAB_ID) || document.getElementById(PANE_ID)) return;
+
+    const modal = document.getElementById(MODAL_ID);
+    const tabbar = document.getElementById('p7m-tabbar');
+    const pane3 = document.getElementById('p7m-pane-3');
+    if (!modal || !tabbar || !pane3) return;
+
+    const EMOTIONS = ['Disciplinado', 'FOMO', 'Miedo', 'Venganza', 'Sobreconfianza'];
+    const ERRORS = [
+        'Ninguno - Plan Respetado',
+        'Entré por FOMO sin confirmación',
+        'Moví el Stop Loss',
+        'Operé contra tendencia BTC',
+        'Sobreapalancamiento',
+        'Salí antes por miedo'
+    ];
+    const DIRECTIONS = ['LONG', 'SHORT', 'SPOT'];
+    const ERROR_SHORT = {
+        'Ninguno - Plan Respetado': 'Ninguno',
+        'Entré por FOMO sin confirmación': 'FOMO',
+        'Moví el Stop Loss': 'Moví SL',
+        'Operé contra tendencia BTC': 'Contra BTC',
+        'Sobreapalancamiento': 'Sobreapalancamiento',
+        'Salí antes por miedo': 'Salí por miedo'
+    };
+
+    let records = [];
+    let resultFilter = 'ALL';
+    let errorFilter = 'ALL';
+    let journalActive = false;
+
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
+    }
+
+    function num(value) {
+        if (value === null || value === undefined || value === '') return null;
+        const n = Number(value);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function clamp(value, min, max) {
+        return Math.min(Math.max(value, min), max);
+    }
+
+    function fmtUsd(value) {
+        const n = num(value);
+        if (n == null) return 'N/D';
+        if (n === 0) return '$0';
+        const sign = n < 0 ? '-' : '';
+        const abs = Math.abs(n);
+        if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+        if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
+        if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
+        return `${sign}$${abs.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+    }
+
+    function fmtSignedUsd(value) {
+        const n = num(value);
+        if (n == null) return '$0.00';
+        const abs = Math.abs(n);
+        const formatted = '$' + abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        if (abs < 0.005) return formatted;
+        return (n > 0 ? '+' : '-') + formatted;
+    }
+
+    function fmtPrice(value) {
+        const n = num(value);
+        if (n == null) return '—';
+        if (n >= 1000) return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+        if (n >= 1) return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 4 });
+        if (n >= 0.01) return '$' + n.toFixed(5);
+        return '$' + n.toFixed(8);
+    }
+
+    function fmtDateShort(value) {
+        const text = String(value || '');
+        if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+            const parts = text.split('-');
+            return `${parts[2]}/${parts[1]}/${parts[0].slice(2)}`;
+        }
+        return text || '—';
+    }
+
+    function today() {
+        const date = new Date();
+        const year = date.getFullYear();
+        const month = String(date.getMonth() + 1).padStart(2, '0');
+        const day = String(date.getDate()).padStart(2, '0');
+        return `${year}-${month}-${day}`;
+    }
+
+    function uid() {
+        return 'p7j-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+    }
+
+    function tone(value) {
+        const n = num(value);
+        if (n == null) return '#9ca3af';
+        return n > 0 ? '#10b981' : (n < 0 ? '#ef4444' : '#9ca3af');
+    }
+
+    function download(filename, mime, content) {
+        const blob = new Blob([content], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+    }
+
+    function csvCell(value) {
+        return '"' + String(value == null ? '' : value).replace(/"/g, '""') + '"';
+    }
+
+    // ------------------------------------------------------------------------
+    // Persistencia
+    // ------------------------------------------------------------------------
+    function normalizeRecord(item) {
+        if (!item || typeof item !== 'object') return null;
+        const pnl = num(item.pnl);
+        if (pnl == null) return null;
+        const date = String(item.date || '').slice(0, 10) || today();
+        const pair = String(item.pair || '').trim().toUpperCase();
+        if (!pair) return null;
+        return {
+            id: String(item.id || uid()),
+            createdAt: num(item.createdAt) || Date.now(),
+            date,
+            pair,
+            direction: DIRECTIONS.includes(item.direction) ? item.direction : 'LONG',
+            entry: num(item.entry),
+            exit: num(item.exit),
+            pnl,
+            rr: num(item.rr),
+            emotion: EMOTIONS.includes(item.emotion) ? item.emotion : 'Disciplinado',
+            error: ERRORS.includes(item.error) ? item.error : 'Ninguno - Plan Respetado',
+            notes: String(item.notes || '').slice(0, 800),
+            checklist: {
+                confirm: !!(item.checklist && item.checklist.confirm),
+                risk: !!(item.checklist && item.checklist.risk),
+                btc: !!(item.checklist && item.checklist.btc)
+            }
+        };
+    }
+
+    function loadRecords() {
+        try {
+            const raw = localStorage.getItem(KEY);
+            const parsed = raw ? JSON.parse(raw) : [];
+            records = Array.isArray(parsed) ? parsed.map(normalizeRecord).filter(Boolean) : [];
+        } catch (error) {
+            records = [];
+        }
+    }
+
+    function persist() {
+        try {
+            localStorage.setItem(KEY, JSON.stringify(records));
+            return true;
+        } catch (error) {
+            setFormStatus('⚠️ No se pudo guardar en localStorage. Revisa el espacio o el modo privado.', '#ef4444');
+            return false;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Estilos
+    // ------------------------------------------------------------------------
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        .p7j-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 12px; }
+        .p7j-stat { position: relative; background: #111827; border: 1px solid #1f2937; border-radius: 9px; padding: 11px 12px; overflow: hidden; }
+        .p7j-stat::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--p7j-accent, #374151); }
+        .p7j-stat.is-error { border-color: #7f1d1d; background: rgba(239,68,68,.06); }
+        .p7j-stat-label { font-size: 9px; text-transform: uppercase; letter-spacing: .06em; color: #6b7280; }
+        .p7j-stat-value { font-size: 20px; font-weight: 900; line-height: 1.2; margin-top: 2px; color: #e5e7eb; }
+        .p7j-stat.is-error .p7j-stat-value { font-size: 13px; line-height: 1.35; color: #fca5a5; }
+        .p7j-stat-sub { font-size: 9px; color: #9ca3af; margin-top: 3px; line-height: 1.4; }
+        .p7j-layout { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(270px, .8fr); gap: 12px; align-items: start; }
+        .p7j-card { background: #111827; border: 1px solid #1f2937; border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+        .p7j-card h4 { margin: 0 0 10px; font-size: 12px; color: #f59e0b; }
+        .p7j-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+        .p7j-field { min-width: 0; }
+        .p7j-field.is-wide { grid-column: 1 / -1; }
+        .p7j-field label { display: block; font-size: 9px; text-transform: uppercase; letter-spacing: .05em; color: #6b7280; margin-bottom: 3px; }
+        .p7j-input, .p7j-select, .p7j-textarea { width: 100%; box-sizing: border-box; background: #0b0e14; border: 1px solid #374151; color: #fff; padding: 7px 9px; border-radius: 6px; font-size: 11px; font-family: inherit; }
+        .p7j-input:focus, .p7j-select:focus, .p7j-textarea:focus { outline: none; border-color: #f59e0b; }
+        .p7j-textarea { resize: vertical; min-height: 64px; line-height: 1.45; }
+        .p7j-check { display: flex; align-items: flex-start; gap: 8px; font-size: 10.5px; color: #d1d5db; padding: 8px; border: 1px solid #374151; border-radius: 7px; background: #0b0e14; cursor: pointer; margin-bottom: 6px; line-height: 1.4; }
+        .p7j-check input { accent-color: #f59e0b; margin-top: 2px; flex: 0 0 auto; }
+        .p7j-check.is-on { border-color: #10b981; background: rgba(16,185,129,.07); }
+        .p7j-check.is-on strong { color: #6ee7b7; }
+        .p7j-check strong { color: #fff; }
+        .p7j-btn { background: #1f2937; color: #d1d5db; border: 1px solid #374151; border-radius: 6px; padding: 7px 11px; font-size: 10px; font-weight: 700; cursor: pointer; }
+        .p7j-btn:hover { filter: brightness(1.15); border-color: #60a5fa; }
+        .p7j-btn.primary { background: #f59e0b; color: #000; border-color: #f59e0b; }
+        .p7j-btn.primary:hover { filter: brightness(1.08); }
+        .p7j-btn.green { background: #10b981; color: #000; border-color: #6ee7b7; }
+        .p7j-btn.ghost { background: #151924; }
+        .p7j-btn:disabled { opacity: .5; cursor: not-allowed; }
+        .p7j-status { font-size: 10px; min-height: 15px; margin-top: 7px; line-height: 1.45; }
+        .p7j-filterbar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+        .p7j-filter { background: #151924; color: #d1d5db; border: 1px solid #374151; border-radius: 5px; padding: 5px 8px; font-size: 9.5px; font-weight: 700; cursor: pointer; }
+        .p7j-filter:hover { border-color: #f59e0b; color: #fcd34d; }
+        .p7j-filter.is-active { background: #f59e0b; color: #000; border-color: #f59e0b; }
+        .p7j-table-wrap { overflow-x: auto; border: 1px solid #1f2937; border-radius: 8px; }
+        .p7j-table { width: 100%; border-collapse: collapse; font-size: 9.5px; min-width: 1040px; }
+        .p7j-table th { position: sticky; top: 0; background: #151924; color: #6b7280; text-align: left; padding: 7px; border-bottom: 1px solid #1f2937; white-space: nowrap; font-weight: 700; z-index: 1; }
+        .p7j-table td { padding: 7px; border-bottom: 1px solid #111827; vertical-align: top; color: #d1d5db; }
+        .p7j-table tr:hover td { background: #0b0e14; }
+        .p7j-table tbody tr:last-child td { border-bottom: none; }
+        .p7j-badge { display: inline-block; font-size: 8.5px; font-weight: 800; padding: 2px 5px; border-radius: 4px; border: 1px solid #374151; background: #0b0e14; color: #d1d5db; white-space: nowrap; }
+        .p7j-badge.long { color: #6ee7b7; border-color: #065f46; background: rgba(16,185,129,.08); }
+        .p7j-badge.short { color: #fca5a5; border-color: #7f1d1d; background: rgba(239,68,68,.08); }
+        .p7j-badge.spot { color: #93c5fd; border-color: #1e3a8a; background: rgba(96,165,250,.08); }
+        .p7j-badge.err { color: #fca5a5; border-color: #7f1d1d; background: rgba(239,68,68,.08); }
+        .p7j-badge.err.none { color: #6ee7b7; border-color: #065f46; background: rgba(16,185,129,.08); }
+        .p7j-badge.emotion { color: #c4b5fd; border-color: #4c1d95; background: rgba(167,139,250,.08); }
+        .p7j-notes { max-width: 230px; color: #9ca3af; line-height: 1.45; }
+        .p7j-del { background: transparent; border: 1px solid #7f1d1d; color: #fca5a5; border-radius: 4px; padding: 2px 6px; cursor: pointer; font-size: 9px; }
+        .p7j-del:hover { background: #ef4444; color: #fff; }
+        .p7j-empty { text-align: center; color: #6b7280; font-size: 11px; padding: 22px; }
+        .p7j-mini-note { font-size: 9px; color: #6b7280; line-height: 1.5; margin-top: 7px; }
+        .p7j-check-status { font-size: 10px; color: #9ca3af; margin-top: 4px; }
+        @media (max-width: 980px) {
+            .p7j-stats { grid-template-columns: 1fr 1fr; }
+            .p7j-layout { grid-template-columns: 1fr; }
+        }
+        @media (max-width: 620px) {
+            .p7j-stats { grid-template-columns: 1fr; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    // ------------------------------------------------------------------------
+    // Pestaña y panel
+    // ------------------------------------------------------------------------
+    const tab = document.createElement('button');
+    tab.id = TAB_ID;
+    tab.type = 'button';
+    tab.className = 'p7m-tab';
+    tab.setAttribute('data-p7j-tab', 'journal');
+    tab.innerHTML = '📓 Diario & Autopsias';
+    tab.title = 'Diario de trading, checklist y archivo de autopsias';
+
+    const tab2 = tabbar.querySelector('[data-p7m-tab="2"]');
+    if (tab2) tab2.insertAdjacentElement('afterend', tab);
+    else tabbar.appendChild(tab);
+
+    const pane = document.createElement('div');
+    pane.id = PANE_ID;
+    pane.style.display = 'none';
+    pane.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+                <div style="font-size:15px;font-weight:bold;color:#f59e0b;">📓 Diario de Trading & Autopsias</div>
+                <div style="font-size:10.5px;color:#9ca3af;">Pestaña 3 · Registra operaciones cerradas, mide tu win rate real y corrige el error que más te cuesta.</div>
+            </div>
+            <div style="font-size:9.5px;color:#6b7280;text-align:right;line-height:1.5;">
+                Persistencia local<br /><code style="color:#9ca3af;">${KEY}</code>
+            </div>
+        </div>
+
+        <div id="p7j-stats" class="p7j-stats"></div>
+
+        <div class="p7j-layout">
+            <div>
+                <div class="p7j-card">
+                    <h4>📝 Registrar operación cerrada</h4>
+                    <div class="p7j-form-grid">
+                        <div class="p7j-field">
+                            <label for="p7j-date">Fecha</label>
+                            <input id="p7j-date" class="p7j-input" type="date" />
+                        </div>
+                        <div class="p7j-field">
+                            <label for="p7j-pair">Par</label>
+                            <input id="p7j-pair" class="p7j-input" type="text" maxlength="20" placeholder="SOLUSDT" autocomplete="off" />
+                        </div>
+                        <div class="p7j-field">
+                            <label for="p7j-direction">Dirección</label>
+                            <select id="p7j-direction" class="p7j-select">
+                                ${DIRECTIONS.map((direction) => `<option value="${direction}">${direction}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div class="p7j-field">
+                            <label for="p7j-entry">Entrada ($)</label>
+                            <input id="p7j-entry" class="p7j-input" type="number" step="any" placeholder="0.00" />
+                        </div>
+                        <div class="p7j-field">
+                            <label for="p7j-exit">Salida ($)</label>
+                            <input id="p7j-exit" class="p7j-input" type="number" step="any" placeholder="0.00" />
+                        </div>
+                        <div class="p7j-field">
+                            <label for="p7j-pnl">PnL Neto ($)</label>
+                            <input id="p7j-pnl" class="p7j-input" type="number" step="any" placeholder="Ej. 45.20 o -18.50" />
+                        </div>
+                        <div class="p7j-field">
+                            <label for="p7j-rr">R:R logrado</label>
+                            <input id="p7j-rr" class="p7j-input" type="number" step="0.01" min="0" placeholder="Ej. 2.5" />
+                        </div>
+                        <div class="p7j-field">
+                            <label for="p7j-emotion">Emoción</label>
+                            <select id="p7j-emotion" class="p7j-select">
+                                ${EMOTIONS.map((emotion) => `<option value="${emotion}">${emotion}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div class="p7j-field is-wide">
+                            <label for="p7j-error">Categoría de error / Autopsia</label>
+                            <select id="p7j-error" class="p7j-select">
+                                ${ERRORS.map((error) => `<option value="${esc(error)}">${esc(error)}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div class="p7j-field is-wide">
+                            <label for="p7j-notes">Notas de aprendizaje</label>
+                            <textarea id="p7j-notes" class="p7j-textarea" maxlength="800" placeholder="¿Qué harías distinto la próxima vez? ¿Qué confirmación faltó?"></textarea>
+                        </div>
+                    </div>
+                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px;">
+                        <button id="p7j-save" type="button" class="p7j-btn primary">💾 Guardar operación</button>
+                        <span id="p7j-form-status" class="p7j-status"></span>
+                    </div>
+                </div>
+            </div>
+
+            <div>
+                <div class="p7j-card">
+                    <h4>✅ Checklist pre-operación</h4>
+                    <label class="p7j-check" data-p7j-check-wrap="confirm">
+                        <input type="checkbox" data-p7j-check="confirm" />
+                        <span><strong>¿Confirmación 4H/1D?</strong><br />Estructura y nivel alineados.</span>
+                    </label>
+                    <label class="p7j-check" data-p7j-check-wrap="risk">
+                        <input type="checkbox" data-p7j-check="risk" />
+                        <span><strong>¿Riesgo ≤ 3%?</strong><br />Tamaño definido antes de entrar.</span>
+                    </label>
+                    <label class="p7j-check" data-p7j-check-wrap="btc">
+                        <input type="checkbox" data-p7j-check="btc" />
+                        <span><strong>¿BTC acompaña?</strong><br />Sin fuerza contraria evidente.</span>
+                    </label>
+                    <div id="p7j-check-status" class="p7j-check-status">0 / 3 comprobaciones</div>
+                    <div class="p7j-mini-note">Las 3 casillas son obligatorias para registrar la operación. Si no las cumples, no es una entrada: es una apuesta.</div>
+                </div>
+
+                <div class="p7j-card">
+                    <h4>🧠 Cómo usar la autopsia</h4>
+                    <div class="p7j-mini-note" style="margin-top:0;">
+                        1. Registra solo operaciones <strong style="color:#d1d5db;">cerradas</strong>.<br />
+                        2. Etiqueta el error real, no el que suena mejor.<br />
+                        3. Revisa el error más costoso y ponle una regla concreta.<br />
+                        4. Filtra por ese error cada semana y comprueba si baja.
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="p7j-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:9px;">
+                <h4 style="margin:0;">📚 Historial y archivo de autopsias</h4>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button id="p7j-export-csv" type="button" class="p7j-btn ghost">💾 Exportar CSV</button>
+                    <button id="p7j-export-json" type="button" class="p7j-btn ghost">📂 Exportar JSON</button>
+                </div>
+            </div>
+            <div class="p7j-filterbar">
+                <span style="font-size:9px;text-transform:uppercase;letter-spacing:.05em;color:#6b7280;">Resultado</span>
+                <button type="button" class="p7j-filter is-active" data-p7j-result="ALL">Todos · 0</button>
+                <button type="button" class="p7j-filter" data-p7j-result="WIN">Ganadores · 0</button>
+                <button type="button" class="p7j-filter" data-p7j-result="LOSS">Perdedores · 0</button>
+                <span style="font-size:9px;text-transform:uppercase;letter-spacing:.05em;color:#6b7280;margin-left:6px;">Error</span>
+                <select id="p7j-filter-error" class="p7j-select" style="max-width:250px;">
+                    <option value="ALL">Todos los errores</option>
+                    ${ERRORS.map((error) => `<option value="${esc(error)}">${esc(error)}</option>`).join('')}
+                </select>
+            </div>
+            <div class="p7j-table-wrap">
+                <table class="p7j-table">
+                    <thead>
+                        <tr>
+                            <th>Fecha</th>
+                            <th>Par</th>
+                            <th>Dir.</th>
+                            <th>Entrada</th>
+                            <th>Salida</th>
+                            <th>PnL neto</th>
+                            <th>R:R</th>
+                            <th>Emoción</th>
+                            <th>Error / Autopsia</th>
+                            <th>Notas</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody id="p7j-table-body"></tbody>
+                </table>
+            </div>
+            <div id="p7j-table-count" class="p7j-mini-note"></div>
+        </div>
+    `;
+    pane3.insertAdjacentElement('afterend', pane);
+
+    // ------------------------------------------------------------------------
+    // Referencias
+    // ------------------------------------------------------------------------
+    const statsBox = document.getElementById('p7j-stats');
+    const tableBody = document.getElementById('p7j-table-body');
+    const tableCount = document.getElementById('p7j-table-count');
+    const formStatus = document.getElementById('p7j-form-status');
+    const checkStatus = document.getElementById('p7j-check-status');
+    const errorFilterSelect = document.getElementById('p7j-filter-error');
+
+    function setFormStatus(text, color) {
+        if (!formStatus) return;
+        formStatus.textContent = text;
+        formStatus.style.color = color || '#9ca3af';
+    }
+
+    // ------------------------------------------------------------------------
+    // Estadísticas
+    // ------------------------------------------------------------------------
+    function computeStats() {
+        const valid = records.filter((record) => Number.isFinite(record.pnl));
+        const wins = valid.filter((record) => record.pnl > 0);
+        const losses = valid.filter((record) => record.pnl < 0);
+        const breakeven = valid.filter((record) => record.pnl === 0);
+        const grossProfit = wins.reduce((sum, record) => sum + record.pnl, 0);
+        const grossLoss = Math.abs(losses.reduce((sum, record) => sum + record.pnl, 0));
+        const net = valid.reduce((sum, record) => sum + record.pnl, 0);
+        const decided = wins.length + losses.length;
+        const winRate = decided > 0 ? (wins.length / decided) * 100 : 0;
+        const profitFactor = grossLoss > 0
+            ? grossProfit / grossLoss
+            : (grossProfit > 0 ? Infinity : null);
+        const rrValues = valid.map((record) => record.rr).filter((value) => Number.isFinite(value) && value > 0);
+        const avgRR = rrValues.length ? rrValues.reduce((sum, value) => sum + value, 0) / rrValues.length : null;
+
+        const byError = {};
+        losses.forEach((record) => {
+            const label = record.error || 'Sin etiqueta';
+            if (label === 'Ninguno - Plan Respetado') return;
+            if (!byError[label]) byError[label] = { count: 0, total: 0 };
+            byError[label].count += 1;
+            byError[label].total += record.pnl;
+        });
+        let worst = null;
+        Object.keys(byError).forEach((label) => {
+            const item = byError[label];
+            if (!worst || item.total < worst.total) worst = { label, count: item.count, total: item.total };
+        });
+
+        return {
+            valid,
+            wins,
+            losses,
+            breakeven,
+            grossProfit,
+            grossLoss,
+            net,
+            winRate,
+            profitFactor,
+            avgRR,
+            worst
+        };
+    }
+
+    function statCard(label, value, sub, accent, isError) {
+        return `<div class="p7j-stat${isError ? ' is-error' : ''}" style="--p7j-accent:${accent || '#374151'};">
+            <div class="p7j-stat-label">${esc(label)}</div>
+            <div class="p7j-stat-value" style="color:${accent || '#e5e7eb'};">${value}</div>
+            <div class="p7j-stat-sub">${sub}</div>
+        </div>`;
+    }
+
+    function renderStats() {
+        if (!statsBox) return;
+        const stats = computeStats();
+        const winAccent = stats.winRate >= 50 ? '#10b981' : (stats.valid.length ? '#ef4444' : '#9ca3af');
+        const pnlAccent = tone(stats.net);
+        const pfText = stats.profitFactor == null
+            ? 'N/D'
+            : (stats.profitFactor === Infinity ? '∞' : stats.profitFactor.toFixed(2));
+        const pfAccent = stats.profitFactor == null
+            ? '#9ca3af'
+            : (stats.profitFactor === Infinity || stats.profitFactor >= 1.5 ? '#10b981' : (stats.profitFactor >= 1 ? '#f59e0b' : '#ef4444'));
+        const rrText = stats.avgRR == null ? 'R:R medio N/D' : `R:R medio ${stats.avgRR.toFixed(2)}`;
+        const worst = stats.worst;
+        const worstSub = worst
+            ? `${worst.count} ${worst.count === 1 ? 'operación' : 'operaciones'} · pérdida ${fmtUsd(Math.abs(worst.total))}`
+            : 'Ninguna pérdida etiquetada como error';
+
+        statsBox.innerHTML = [
+            statCard(
+                'Win Rate',
+                `${stats.winRate.toFixed(1)}%`,
+                `${stats.wins.length} ganadas / ${stats.losses.length} perdidas${stats.breakeven.length ? ` · ${stats.breakeven.length} breakeven` : ''}`,
+                winAccent
+            ),
+            statCard(
+                'PnL Neto Acumulado',
+                fmtSignedUsd(stats.net),
+                `${stats.valid.length} ${stats.valid.length === 1 ? 'operación cerrada' : 'operaciones cerradas'}`,
+                pnlAccent
+            ),
+            statCard(
+                'R-Múltiplo / Factor de Beneficio',
+                pfText,
+                `${rrText} · Ganancias ${fmtUsd(stats.grossProfit)} / Pérdidas ${fmtUsd(stats.grossLoss)}`,
+                pfAccent
+            ),
+            statCard(
+                'Error más costoso · Autopsia',
+                worst ? esc(worst.label) : 'Sin errores',
+                worstSub,
+                worst ? '#ef4444' : '#10b981',
+                !!worst
+            )
+        ].join('');
+    }
+
+    // ------------------------------------------------------------------------
+    // Tabla y filtros
+    // ------------------------------------------------------------------------
+    function filteredRecords() {
+        return records
+            .slice()
+            .sort((a, b) => {
+                const byDate = String(b.date || '').localeCompare(String(a.date || ''));
+                if (byDate !== 0) return byDate;
+                return (b.createdAt || 0) - (a.createdAt || 0);
+            })
+            .filter((record) => {
+                if (resultFilter === 'WIN' && !(record.pnl > 0)) return false;
+                if (resultFilter === 'LOSS' && !(record.pnl < 0)) return false;
+                if (errorFilter !== 'ALL' && record.error !== errorFilter) return false;
+                return true;
+            });
+    }
+
+    function renderTable() {
+        if (!tableBody) return;
+        const rows = filteredRecords();
+        const wins = records.filter((record) => record.pnl > 0).length;
+        const losses = records.filter((record) => record.pnl < 0).length;
+
+        document.querySelectorAll('[data-p7j-result]').forEach((button) => {
+            const filter = button.getAttribute('data-p7j-result');
+            button.classList.toggle('is-active', filter === resultFilter);
+            const count = filter === 'ALL' ? records.length : (filter === 'WIN' ? wins : losses);
+            const label = filter === 'ALL' ? 'Todos' : (filter === 'WIN' ? 'Ganadores' : 'Perdedores');
+            button.textContent = `${label} · ${count}`;
+        });
+
+        if (!rows.length) {
+            tableBody.innerHTML = `<tr><td colspan="11"><div class="p7j-empty">${records.length ? 'No hay operaciones que cumplan los filtros.' : 'Todavía no hay operaciones registradas. Empieza por una autopsia honesta.'}</div></td></tr>`;
+        } else {
+            tableBody.innerHTML = rows.map((record) => {
+                const errorShort = ERROR_SHORT[record.error] || record.error;
+                const isNone = record.error === 'Ninguno - Plan Respetado';
+                const notes = String(record.notes || '');
+                const notesShort = notes.length > 110 ? notes.slice(0, 110) + '…' : notes;
+                const directionClass = record.direction === 'LONG' ? 'long' : (record.direction === 'SHORT' ? 'short' : 'spot');
+                return `<tr>
+                    <td>${esc(fmtDateShort(record.date))}</td>
+                    <td><strong style="color:#fff;">${esc(record.pair)}</strong></td>
+                    <td><span class="p7j-badge ${directionClass}">${esc(record.direction)}</span></td>
+                    <td>${esc(fmtPrice(record.entry))}</td>
+                    <td>${esc(fmtPrice(record.exit))}</td>
+                    <td style="color:${tone(record.pnl)};font-weight:800;">${esc(fmtSignedUsd(record.pnl))}</td>
+                    <td>${record.rr != null ? esc(record.rr.toFixed(2) + 'R') : '—'}</td>
+                    <td><span class="p7j-badge emotion">${esc(record.emotion)}</span></td>
+                    <td><span class="p7j-badge err ${isNone ? 'none' : ''}" title="${esc(record.error)}">${esc(errorShort)}</span></td>
+                    <td class="p7j-notes" title="${esc(notes)}">${notes ? esc(notesShort) : '—'}</td>
+                    <td><button type="button" class="p7j-del" data-p7j-del="${esc(record.id)}" title="Eliminar registro">🗑️</button></td>
+                </tr>`;
+            }).join('');
+        }
+
+        if (tableCount) {
+            tableCount.textContent = `${rows.length} de ${records.length} ${records.length === 1 ? 'operación' : 'operaciones'} visible${rows.length === 1 ? '' : 's'} · ${wins} ganadoras / ${losses} perdedoras.`;
+        }
+        const csvButton = document.getElementById('p7j-export-csv');
+        const jsonButton = document.getElementById('p7j-export-json');
+        if (csvButton) csvButton.disabled = records.length === 0;
+        if (jsonButton) jsonButton.disabled = records.length === 0;
+    }
+
+    function renderAll() {
+        renderStats();
+        renderTable();
+    }
+
+    // ------------------------------------------------------------------------
+    // Formulario
+    // ------------------------------------------------------------------------
+    const dateInput = document.getElementById('p7j-date');
+    const pairInput = document.getElementById('p7j-pair');
+    const directionInput = document.getElementById('p7j-direction');
+    const entryInput = document.getElementById('p7j-entry');
+    const exitInput = document.getElementById('p7j-exit');
+    const pnlInput = document.getElementById('p7j-pnl');
+    const rrInput = document.getElementById('p7j-rr');
+    const emotionInput = document.getElementById('p7j-emotion');
+    const errorInput = document.getElementById('p7j-error');
+    const notesInput = document.getElementById('p7j-notes');
+
+    function checklistState() {
+        const confirm = document.querySelector('[data-p7j-check="confirm"]');
+        const risk = document.querySelector('[data-p7j-check="risk"]');
+        const btc = document.querySelector('[data-p7j-check="btc"]');
+        return {
+            confirm: !!(confirm && confirm.checked),
+            risk: !!(risk && risk.checked),
+            btc: !!(btc && btc.checked)
+        };
+    }
+
+    function renderChecklistState() {
+        const state = checklistState();
+        let count = 0;
+        ['confirm', 'risk', 'btc'].forEach((key) => {
+            const checkbox = document.querySelector(`[data-p7j-check="${key}"]`);
+            const wrap = document.querySelector(`[data-p7j-check-wrap="${key}"]`);
+            if (wrap) wrap.classList.toggle('is-on', !!(checkbox && checkbox.checked));
+            if (checkbox && checkbox.checked) count += 1;
+        });
+        if (checkStatus) {
+            checkStatus.textContent = `${count} / 3 comprobaciones`;
+            checkStatus.style.color = count === 3 ? '#10b981' : '#9ca3af';
+        }
+    }
+
+    function resetForm() {
+        if (dateInput) dateInput.value = today();
+        if (pairInput) pairInput.value = '';
+        if (directionInput) directionInput.value = 'LONG';
+        if (entryInput) entryInput.value = '';
+        if (exitInput) exitInput.value = '';
+        if (pnlInput) pnlInput.value = '';
+        if (rrInput) rrInput.value = '';
+        if (emotionInput) emotionInput.value = 'Disciplinado';
+        if (errorInput) errorInput.value = 'Ninguno - Plan Respetado';
+        if (notesInput) notesInput.value = '';
+        document.querySelectorAll('[data-p7j-check]').forEach((checkbox) => { checkbox.checked = false; });
+        renderChecklistState();
+    }
+
+    function handleSave() {
+        const checklist = checklistState();
+        if (!checklist.confirm || !checklist.risk || !checklist.btc) {
+            setFormStatus('⚠️ Completa las 3 casillas del checklist antes de registrar. La disciplina también se audita.', '#f59e0b');
+            return;
+        }
+        const pair = String(pairInput && pairInput.value || '').trim().toUpperCase();
+        if (!pair) {
+            setFormStatus('⚠️ Escribe el par operado (ej. SOLUSDT).', '#ef4444');
+            if (pairInput) pairInput.focus();
+            return;
+        }
+        const pnlText = String(pnlInput && pnlInput.value || '').trim();
+        const pnl = num(pnlText);
+        if (pnlText === '' || pnl == null) {
+            setFormStatus('⚠️ El PnL neto es obligatorio. Puede ser positivo, negativo o 0.', '#ef4444');
+            if (pnlInput) pnlInput.focus();
+            return;
+        }
+        const entry = entryInput && entryInput.value !== '' ? num(entryInput.value) : null;
+        const exit = exitInput && exitInput.value !== '' ? num(exitInput.value) : null;
+        const rr = rrInput && rrInput.value !== '' ? num(rrInput.value) : null;
+        if (entryInput && entryInput.value !== '' && entry == null) {
+            setFormStatus('⚠️ La entrada debe ser un número válido.', '#ef4444');
+            return;
+        }
+        if (exitInput && exitInput.value !== '' && exit == null) {
+            setFormStatus('⚠️ La salida debe ser un número válido.', '#ef4444');
+            return;
+        }
+        if (rrInput && rrInput.value !== '' && rr == null) {
+            setFormStatus('⚠️ El R:R debe ser un número válido.', '#ef4444');
+            return;
+        }
+
+        const record = {
+            id: uid(),
+            createdAt: Date.now(),
+            date: (dateInput && dateInput.value) || today(),
+            pair,
+            direction: DIRECTIONS.includes(directionInput && directionInput.value) ? directionInput.value : 'LONG',
+            entry,
+            exit,
+            pnl,
+            rr,
+            emotion: EMOTIONS.includes(emotionInput && emotionInput.value) ? emotionInput.value : 'Disciplinado',
+            error: ERRORS.includes(errorInput && errorInput.value) ? errorInput.value : 'Ninguno - Plan Respetado',
+            notes: String(notesInput && notesInput.value || '').trim().slice(0, 800),
+            checklist
+        };
+
+        records.push(record);
+        if (!persist()) {
+            records.pop();
+            return;
+        }
+        renderAll();
+        resetForm();
+        setFormStatus(`✅ Operación ${pair} guardada. Autopsia registrada: ${ERROR_SHORT[record.error] || record.error}.`, '#10b981');
+    }
+
+    // ------------------------------------------------------------------------
+    // Exportaciones
+    // ------------------------------------------------------------------------
+    function exportCsv() {
+        if (!records.length) return;
+        const headers = ['Fecha', 'Par', 'Direccion', 'Entrada', 'Salida', 'PnL Neto', 'R:R', 'Emocion', 'Error', 'Notas', 'Checklist 4H/1D', 'Checklist Riesgo', 'Checklist BTC', 'Creado'];
+        const lines = [headers.map(csvCell).join(',')];
+        records.slice().sort((a, b) => String(b.date || '').localeCompare(String(a.date || ''))).forEach((record) => {
+            lines.push([
+                record.date,
+                record.pair,
+                record.direction,
+                record.entry == null ? '' : record.entry,
+                record.exit == null ? '' : record.exit,
+                record.pnl,
+                record.rr == null ? '' : record.rr,
+                record.emotion,
+                record.error,
+                record.notes || '',
+                record.checklist && record.checklist.confirm ? 'Si' : 'No',
+                record.checklist && record.checklist.risk ? 'Si' : 'No',
+                record.checklist && record.checklist.btc ? 'Si' : 'No',
+                new Date(record.createdAt || Date.now()).toISOString()
+            ].map(csvCell).join(','));
+        });
+        download(`panel7-diario-${today()}.csv`, 'text/csv;charset=utf-8', '\uFEFF' + lines.join('\r\n'));
+        setFormStatus('💾 CSV exportado con todo el historial.', '#10b981');
+    }
+
+    function exportJson() {
+        if (!records.length) return;
+        const payload = {
+            exportedAt: new Date().toISOString(),
+            storageKey: KEY,
+            version: 1,
+            records: records.slice().sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+        };
+        download(`panel7-diario-${today()}.json`, 'application/json;charset=utf-8', JSON.stringify(payload, null, 2));
+        setFormStatus('📂 JSON exportado con todo el historial.', '#10b981');
+    }
+
+    // ------------------------------------------------------------------------
+    // Eventos
+    // ------------------------------------------------------------------------
+    document.getElementById('p7j-save').addEventListener('click', handleSave);
+    document.getElementById('p7j-export-csv').addEventListener('click', exportCsv);
+    document.getElementById('p7j-export-json').addEventListener('click', exportJson);
+
+    document.querySelectorAll('[data-p7j-check]').forEach((checkbox) => {
+        checkbox.addEventListener('change', renderChecklistState);
+    });
+
+    document.querySelectorAll('[data-p7j-result]').forEach((button) => {
+        button.addEventListener('click', () => {
+            resultFilter = button.getAttribute('data-p7j-result') || 'ALL';
+            renderTable();
+        });
+    });
+
+    if (errorFilterSelect) {
+        errorFilterSelect.addEventListener('change', () => {
+            errorFilter = errorFilterSelect.value || 'ALL';
+            renderTable();
+        });
+    }
+
+    if (tableBody) {
+        tableBody.addEventListener('click', (event) => {
+            const button = event.target.closest('[data-p7j-del]');
+            if (!button) return;
+            const id = button.getAttribute('data-p7j-del');
+            const record = records.find((item) => item.id === id);
+            if (!record) return;
+            if (!window.confirm(`¿Eliminar la operación ${record.pair} del ${fmtDateShort(record.date)}?`)) return;
+            const previous = records;
+            records = records.filter((item) => item.id !== id);
+            if (!persist()) {
+                records = previous;
+                renderAll();
+                return;
+            }
+            renderAll();
+            setFormStatus('🗑️ Registro eliminado.', '#f59e0b');
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // Cambio de pestaña (sin tocar la lógica existente)
+    // ------------------------------------------------------------------------
+    function hideExistingPanes() {
+        ['p7m-pane-1', 'p7m-pane-2', 'p7m-pane-3'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) el.style.display = 'none';
+        });
+    }
+
+    function showJournal() {
+        journalActive = true;
+        hideExistingPanes();
+        pane.style.display = 'block';
+        document.querySelectorAll('#p7m-tabbar .p7m-tab').forEach((button) => {
+            button.classList.toggle('is-active', button === tab);
+        });
+        loadRecords();
+        renderAll();
+        renderChecklistState();
+        window.setTimeout(() => {
+            const first = document.getElementById('p7j-pair');
+            if (first) first.focus();
+        }, 80);
+    }
+
+    function hideJournal() {
+        journalActive = false;
+        pane.style.display = 'none';
+        tab.classList.remove('is-active');
+    }
+
+    tab.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        showJournal();
+    });
+
+    document.querySelectorAll('[data-p7m-tab]').forEach((button) => {
+        button.addEventListener('click', () => {
+            hideJournal();
+        });
+    });
+
+    // Al reabrir el modal, el módulo original vuelve a su pestaña activa.
+    // Este observador restaura el Diario si era la pestaña visible.
+    const modalObserver = new MutationObserver(() => {
+        if (modal.style.display !== 'block') return;
+        window.setTimeout(() => {
+            if (!journalActive) {
+                pane.style.display = 'none';
+                return;
+            }
+            hideExistingPanes();
+            pane.style.display = 'block';
+            document.querySelectorAll('#p7m-tabbar .p7m-tab').forEach((button) => {
+                button.classList.toggle('is-active', button === tab);
+            });
+        }, 0);
+    });
+    modalObserver.observe(modal, { attributes: true, attributeFilter: ['style'] });
+
+    // ------------------------------------------------------------------------
+    // Arranque
+    // ------------------------------------------------------------------------
+    if (dateInput) dateInput.value = today();
+    loadRecords();
+    renderAll();
+    renderChecklistState();
+    setFormStatus('Se guarda en este navegador. Exporta CSV/JSON para respaldar.', '#6b7280');
+})();
