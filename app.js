@@ -20989,3 +20989,927 @@
         init();
     }
 })();
+
+// ============================================================================
+// PANEL 02 · MIEDO Y CODICIA PRO + VELAS DE BTC
+// Widget #p2-fear-greed-pro-widget insertado antes del CBBI.
+// Histórico F&G completo, velas BTC con caché, gauge, rangos y canvas doble eje.
+// No modifica el CBBI ni otros módulos.
+// ============================================================================
+(function initPanel2FearGreedProModule() {
+    const WIDGET_ID = 'p2-fear-greed-pro-widget';
+    const STYLE_ID = 'p2fg-style';
+    const RANGES = [
+        { id: '30d', label: '30 días', days: 30 },
+        { id: '90d', label: '90 días', days: 90 },
+        { id: '1y', label: '1 año', days: 365 },
+        { id: '3y', label: '3 años', days: 1095 },
+        { id: 'all', label: 'Todo', days: Infinity }
+    ];
+    const ZONES = [
+        { min: 0, max: 24, label: 'Miedo extremo', color: '#dc2626' },
+        { min: 25, max: 44, label: 'Miedo', color: '#f97316' },
+        { min: 45, max: 55, label: 'Neutral', color: '#eab308' },
+        { min: 56, max: 74, label: 'Codicia', color: '#22c55e' },
+        { min: 75, max: 100, label: 'Codicia extrema', color: '#10b981' }
+    ];
+
+    const state = {
+        fng: [],
+        btc: [],
+        merged: [],
+        visible: [],
+        range: '90d',
+        loading: false,
+        loadingStarted: 0,
+        error: null,
+        hoverIndex: null,
+        geometry: null
+    };
+
+    let widget = null;
+    let canvas = null;
+    let ctx = null;
+    let tooltip = null;
+    let mutationObserver = null;
+    let resizeObserver = null;
+    let drawRaf = 0;
+    let loadedOnce = false;
+
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
+    }
+
+    function clamp(value, min, max) {
+        return Math.min(Math.max(value, min), max);
+    }
+
+    function zoneFor(value) {
+        const n = Number(value);
+        if (!Number.isFinite(n)) return { min: 0, max: 100, label: 'Sin datos', color: '#6b7280' };
+        return ZONES.find((zone) => n >= zone.min && n <= zone.max) || ZONES[0];
+    }
+
+    function parseDate(value) {
+        return new Date(value + 'T00:00:00Z');
+    }
+
+    function dateStr(date) {
+        return date.toISOString().slice(0, 10);
+    }
+
+    function addDays(dateString, days) {
+        const date = parseDate(dateString);
+        date.setUTCDate(date.getUTCDate() + days);
+        return dateStr(date);
+    }
+
+    function formatShortDate(value) {
+        const date = parseDate(value);
+        if (Number.isNaN(date.getTime())) return value;
+        return date.toLocaleDateString('es-ES', { day: '2-digit', month: 'short' });
+    }
+
+    function formatLongDate(value) {
+        const date = parseDate(value);
+        if (Number.isNaN(date.getTime())) return value;
+        return date.toLocaleDateString('es-ES', { day: '2-digit', month: 'short', year: 'numeric' });
+    }
+
+    function formatAxisDate(value, longRange) {
+        const date = parseDate(value);
+        if (Number.isNaN(date.getTime())) return value;
+        return longRange
+            ? date.toLocaleDateString('es-ES', { month: 'short', year: '2-digit' })
+            : date.toLocaleDateString('es-ES', { day: '2-digit', month: 'short' });
+    }
+
+    function fmtPrice(value) {
+        const n = Number(value);
+        if (!Number.isFinite(n)) return '—';
+        if (n >= 1e6) return '$' + (n / 1e6).toFixed(2) + 'M';
+        if (n >= 1e3) return '$' + (n / 1e3).toFixed(1) + 'K';
+        return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 0 });
+    }
+
+    function fmtPriceFull(value) {
+        const n = Number(value);
+        if (!Number.isFinite(n)) return '—';
+        return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+    }
+
+    // ------------------------------------------------------------------------
+    // Red
+    // ------------------------------------------------------------------------
+    async function fetchJson(url, timeoutMs = 25000) {
+        const attempts = [url];
+        try {
+            const local = typeof window.QuantLocalProxy === 'function' ? window.QuantLocalProxy(url) : null;
+            if (local) attempts.push(local);
+        } catch (error) { /* sin proxy */ }
+        attempts.push('https://api.allorigins.win/raw?url=' + encodeURIComponent(url));
+        let lastError = null;
+        for (const target of attempts) {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const response = await fetch(target, { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                return await response.json();
+            } catch (error) {
+                lastError = error;
+            } finally {
+                window.clearTimeout(timer);
+            }
+        }
+        throw lastError || new Error('Sin respuesta');
+    }
+
+    async function fetchFearGreed() {
+        let data;
+        try {
+            data = await fetchJson('https://api.alternative.me/fng/?limit=0&format=json', 35000);
+        } catch (error) {
+            data = await fetchJson('https://api.alternative.me/fng/?limit=2000&format=json', 30000);
+        }
+        const rows = data && Array.isArray(data.data) ? data.data : [];
+        if (!rows.length) throw new Error('Fear & Greed sin datos');
+        const byDate = new Map();
+        rows.forEach((row) => {
+            const timestamp = Number(row.timestamp);
+            const value = Number(row.value);
+            if (!Number.isFinite(timestamp) || !Number.isFinite(value)) return;
+            const date = new Date(timestamp * 1000).toISOString().slice(0, 10);
+            byDate.set(date, {
+                date,
+                value,
+                classification: String(row.value_classification || '')
+            });
+        });
+        return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+    }
+
+    async function fetchBtcHistory() {
+        const all = [];
+        let endTime = null;
+        for (let call = 0; call < 3; call += 1) {
+            const params = 'symbol=BTCUSDT&interval=1d&limit=1000' + (endTime ? `&endTime=${endTime}` : '');
+            let rows;
+            try {
+                rows = await fetchJson('https://api.binance.com/api/v3/klines?' + params, 30000);
+            } catch (error) {
+                if (!all.length) throw error;
+                break;
+            }
+            if (!Array.isArray(rows) || !rows.length) break;
+            all.push(...rows);
+            endTime = Number(rows[0][0]) - 1;
+            if (rows.length < 1000) break;
+        }
+        const byDate = new Map();
+        all.forEach((row) => {
+            const open = Number(row[1]);
+            const high = Number(row[2]);
+            const low = Number(row[3]);
+            const close = Number(row[4]);
+            const time = Number(row[0]);
+            if (![open, high, low, close, time].every(Number.isFinite)) return;
+            const date = new Date(time).toISOString().slice(0, 10);
+            byDate.set(date, { date, time, open, high, low, close });
+        });
+        return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+    }
+
+    function buildMerged() {
+        if (!state.fng.length || !state.btc.length) return [];
+        const btcByDate = new Map(state.btc.map((candle) => [candle.date, candle]));
+        return state.fng
+            .filter((record) => btcByDate.has(record.date))
+            .map((record) => ({
+                date: record.date,
+                fng: record.value,
+                classification: record.classification,
+                candle: btcByDate.get(record.date)
+            }))
+            .sort((a, b) => a.date.localeCompare(b.date));
+    }
+
+    function mondayKey(dateValue) {
+        const date = parseDate(dateValue);
+        const day = date.getUTCDay();
+        const diff = (day + 6) % 7;
+        date.setUTCDate(date.getUTCDate() - diff);
+        return date.toISOString().slice(0, 10);
+    }
+
+    function aggregateWeekly(rows) {
+        const groups = new Map();
+        rows.forEach((row) => {
+            const key = mondayKey(row.date);
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(row);
+        });
+        return [...groups.values()].map((group) => {
+            const first = group[0];
+            const last = group[group.length - 1];
+            return {
+                date: last.date,
+                fng: last.fng,
+                classification: last.classification,
+                candle: {
+                    date: last.date,
+                    open: first.candle.open,
+                    high: Math.max(...group.map((item) => item.candle.high)),
+                    low: Math.min(...group.map((item) => item.candle.low)),
+                    close: last.candle.close
+                }
+            };
+        }).sort((a, b) => a.date.localeCompare(b.date));
+    }
+
+    function visibleSeries() {
+        if (!state.merged.length) return [];
+        const range = RANGES.find((item) => item.id === state.range) || RANGES[1];
+        const latest = state.merged[state.merged.length - 1].date;
+        let rows = state.merged;
+        if (Number.isFinite(range.days)) {
+            const from = addDays(latest, -range.days);
+            rows = rows.filter((row) => row.date >= from);
+        }
+        if (state.range === '3y' || state.range === 'all') rows = aggregateWeekly(rows);
+        return rows;
+    }
+
+    // ------------------------------------------------------------------------
+    // Cabecera y KPIs
+    // ------------------------------------------------------------------------
+    function recordAtOffset(days) {
+        if (!state.fng.length) return null;
+        const latest = state.fng[state.fng.length - 1];
+        const target = addDays(latest.date, -days);
+        const exact = state.fng.find((record) => record.date === target);
+        if (exact) return exact;
+        const previous = state.fng.filter((record) => record.date <= target);
+        return previous.length ? previous[previous.length - 1] : null;
+    }
+
+    function yearExtreme(type) {
+        if (!state.fng.length) return null;
+        const latest = state.fng[state.fng.length - 1];
+        const from = addDays(latest.date, -365);
+        const rows = state.fng.filter((record) => record.date >= from);
+        if (!rows.length) return null;
+        return rows.reduce((best, record) => {
+            if (type === 'max') return record.value > best.value ? record : best;
+            return record.value < best.value ? record : best;
+        }, rows[0]);
+    }
+
+    function miniCard(label, record, extra) {
+        const zone = zoneFor(record ? record.value : null);
+        const value = record ? record.value : '—';
+        return `<div class="p2fg-mini">
+            <div class="p2fg-mini-label">${esc(label)}</div>
+            <div class="p2fg-mini-value" style="color:${zone.color};">${value}<span class="p2fg-mini-dot" style="background:${zone.color};"></span></div>
+            <div class="p2fg-mini-sub">${record ? esc(zone.label) : 'Sin datos'}${extra ? ` · ${esc(extra)}` : ''}</div>
+        </div>`;
+    }
+
+    function renderTop() {
+        const top = document.getElementById('p2fg-top');
+        if (!top) return;
+        const latest = state.fng.length ? state.fng[state.fng.length - 1] : null;
+        const yesterday = recordAtOffset(1);
+        const week = recordAtOffset(7);
+        const month = recordAtOffset(30);
+        const maxYear = yearExtreme('max');
+        const minYear = yearExtreme('min');
+        const zone = zoneFor(latest ? latest.value : null);
+        const value = latest ? latest.value : null;
+        const angle = value == null ? Math.PI : Math.PI * (1 - (value / 100));
+        const needleX = 100 + (68 * Math.cos(angle));
+        const needleY = 100 - (68 * Math.sin(angle));
+
+        top.innerHTML = `
+            <div class="p2fg-gauge-card">
+                <div class="p2fg-kicker">Hoy</div>
+                <div class="p2fg-gauge-wrap">
+                    <svg viewBox="0 0 200 120" role="img" aria-label="Velocímetro de miedo y codicia">
+                        <path d="M 20 100 A 80 80 0 0 1 180 100" fill="none" stroke="#1f2937" stroke-width="15" stroke-linecap="round"></path>
+                        ${ZONES.map((item) => {
+                            const span = item.max - item.min + 1;
+                            return `<path d="M 20 100 A 80 80 0 0 1 180 100" pathLength="100" fill="none" stroke="${item.color}" stroke-width="15" stroke-dasharray="${span} ${100 - span}" stroke-dashoffset="${-item.min}"></path>`;
+                        }).join('')}
+                        ${value == null ? '' : `<line x1="100" y1="100" x2="${needleX.toFixed(2)}" y2="${needleY.toFixed(2)}" stroke="${zone.color}" stroke-width="3.5" stroke-linecap="round"></line><circle cx="100" cy="100" r="4" fill="${zone.color}" stroke="#0b0e14" stroke-width="2"></circle>`}
+                    </svg>
+                    <div class="p2fg-gauge-center">
+                        <div class="p2fg-gauge-value" style="color:${zone.color};">${value == null ? '—' : value}</div>
+                        <div class="p2fg-gauge-label">${latest ? esc(zone.label) : 'Sin datos'}</div>
+                    </div>
+                </div>
+                <div class="p2fg-gauge-date">${latest ? esc(formatLongDate(latest.date)) : '—'}</div>
+            </div>
+            <div class="p2fg-mini-grid">
+                ${miniCard('Ayer', yesterday)}
+                ${miniCard('Hace 7 días', week)}
+                ${miniCard('Hace 30 días', month)}
+                ${miniCard('Máximo del año', maxYear, maxYear ? formatShortDate(maxYear.date) : '')}
+                ${miniCard('Mínimo del año', minYear, minYear ? formatShortDate(minYear.date) : '')}
+            </div>`;
+    }
+
+    function setStatus(text, color) {
+        const status = document.getElementById('p2fg-status');
+        if (!status) return;
+        status.textContent = text;
+        status.style.color = color || '#9ca3af';
+    }
+
+    function renderRanges() {
+        document.querySelectorAll('[data-p2fg-range]').forEach((button) => {
+            const active = button.getAttribute('data-p2fg-range') === state.range;
+            button.classList.toggle('is-active', active);
+            button.setAttribute('aria-pressed', String(active));
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // Canvas
+    // ------------------------------------------------------------------------
+    function scheduleDraw() {
+        if (drawRaf) return;
+        drawRaf = window.requestAnimationFrame(() => {
+            drawRaf = 0;
+            draw();
+        });
+    }
+
+    function clearHover() {
+        state.hoverIndex = null;
+        if (tooltip) tooltip.style.display = 'none';
+        scheduleDraw();
+    }
+
+    function priceYFactory(minPrice, maxPrice, useLog, top, height) {
+        if (!Number.isFinite(minPrice) || !Number.isFinite(maxPrice) || maxPrice <= minPrice) {
+            return () => top + height / 2;
+        }
+        if (useLog && minPrice > 0) {
+            const logMin = Math.log(minPrice);
+            const logMax = Math.log(maxPrice);
+            return (price) => top + (1 - ((Math.log(Math.max(price, minPrice)) - logMin) / (logMax - logMin))) * height;
+        }
+        return (price) => top + (1 - ((price - minPrice) / (maxPrice - minPrice))) * height;
+    }
+
+    function pickExtremes(series) {
+        const n = series.length;
+        if (n < 6) return [];
+        let maxIndex = 0;
+        let minIndex = 0;
+        series.forEach((point, index) => {
+            if (point.candle.high > series[maxIndex].candle.high) maxIndex = index;
+            if (point.candle.low < series[minIndex].candle.low) minIndex = index;
+        });
+        const selected = [{ index: maxIndex, type: 'max' }, { index: minIndex, type: 'min' }];
+        const windowSize = Math.max(2, Math.floor(n / 40));
+        const minDistance = Math.max(2, Math.floor(n / 12));
+        const locals = [];
+        for (let i = windowSize; i < n - windowSize; i += 1) {
+            const high = series[i].candle.high;
+            const low = series[i].candle.low;
+            let isHigh = true;
+            let isLow = true;
+            for (let j = i - windowSize; j <= i + windowSize; j += 1) {
+                if (j === i) continue;
+                if (series[j].candle.high >= high) isHigh = false;
+                if (series[j].candle.low <= low) isLow = false;
+            }
+            if (isHigh) locals.push({ index: i, type: 'max', score: high - series[i].candle.close });
+            if (isLow) locals.push({ index: i, type: 'min', score: series[i].candle.close - low });
+        }
+        locals.sort((a, b) => b.score - a.score);
+        for (const candidate of locals) {
+            if (selected.length >= 6) break;
+            if (selected.every((item) => Math.abs(item.index - candidate.index) >= minDistance)) {
+                selected.push(candidate);
+            }
+        }
+        if (selected.length < 4) {
+            const step = Math.max(1, Math.floor(n / 4));
+            for (let k = 1; k < 4 && selected.length < 6; k += 1) {
+                const index = Math.min(n - 2, k * step);
+                if (selected.every((item) => Math.abs(item.index - index) >= 2)) {
+                    selected.push({ index, type: series[index].candle.close >= series[index].candle.open ? 'max' : 'min' });
+                }
+            }
+        }
+        return selected.slice(0, 6).sort((a, b) => a.index - b.index);
+    }
+
+    function roundRect(context, x, y, width, height, radius) {
+        const r = Math.min(radius, width / 2, height / 2);
+        context.beginPath();
+        context.moveTo(x + r, y);
+        context.lineTo(x + width - r, y);
+        context.quadraticCurveTo(x + width, y, x + width, y + r);
+        context.lineTo(x + width, y + height - r);
+        context.quadraticCurveTo(x + width, y + height, x + width - r, y + height);
+        context.lineTo(x + r, y + height);
+        context.quadraticCurveTo(x, y + height, x, y + height - r);
+        context.lineTo(x, y + r);
+        context.quadraticCurveTo(x, y, x + r, y);
+        context.closePath();
+    }
+
+    function draw() {
+        if (!canvas || !ctx) return;
+        const width = canvas.clientWidth;
+        const height = canvas.clientHeight;
+        if (width < 40 || height < 40) return;
+        const dpr = window.devicePixelRatio || 1;
+        if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+            canvas.width = Math.round(width * dpr);
+            canvas.height = Math.round(height * dpr);
+        }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, width, height);
+        ctx.fillStyle = '#090d16';
+        ctx.fillRect(0, 0, width, height);
+
+        const series = state.visible;
+        if (!series.length) {
+            ctx.fillStyle = '#6b7280';
+            ctx.font = '12px Segoe UI, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('Cargando histórico de Fear & Greed y velas de BTC…', width / 2, height / 2);
+            state.geometry = null;
+            return;
+        }
+
+        const padL = 32;
+        const padR = 64;
+        const padT = 20;
+        const padB = 26;
+        const plotW = width - padL - padR;
+        const plotH = height - padT - padB;
+        const n = series.length;
+        const slot = plotW / n;
+        const useLog = (state.range === '3y' || state.range === 'all');
+        const minPrice = Math.min(...series.map((point) => point.candle.low));
+        const maxPrice = Math.max(...series.map((point) => point.candle.high));
+        const yPrice = priceYFactory(minPrice, maxPrice, useLog, padT, plotH);
+        const yFng = (value) => padT + (1 - (clamp(value, 0, 100) / 100)) * plotH;
+        const xAt = (index) => padL + ((index + 0.5) * slot);
+
+        state.geometry = { padL, padR, padT, padB, plotW, plotH, n, slot, series, xAt, yPrice, yFng, minPrice, maxPrice, useLog };
+
+        // Guías de sentimiento
+        [25, 50, 75].forEach((value) => {
+            const y = yFng(value);
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([3, 4]);
+            ctx.beginPath();
+            ctx.moveTo(padL, y);
+            ctx.lineTo(padL + plotW, y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = '#6b7280';
+            ctx.font = '8px Segoe UI, sans-serif';
+            ctx.textAlign = 'right';
+            ctx.fillText(String(value), padL - 5, y + 3);
+        });
+
+        // Barras F&G
+        ctx.globalAlpha = 0.35;
+        series.forEach((point, index) => {
+            const zone = zoneFor(point.fng);
+            const x = xAt(index);
+            const barWidth = Math.max(1, slot * 0.6);
+            const y = yFng(point.fng);
+            ctx.fillStyle = zone.color;
+            ctx.fillRect(x - barWidth / 2, y, barWidth, padT + plotH - y);
+        });
+        ctx.globalAlpha = 1;
+
+        // Velas BTC
+        const dense = n > 260;
+        if (!dense) {
+            series.forEach((point, index) => {
+                const candle = point.candle;
+                const x = xAt(index);
+                const bullish = candle.close >= candle.open;
+                const color = bullish ? '#10b981' : '#ef4444';
+                const bodyWidth = Math.max(1, Math.min(8, slot * 0.55));
+                ctx.strokeStyle = color;
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(x, yPrice(candle.high));
+                ctx.lineTo(x, yPrice(candle.low));
+                ctx.stroke();
+                const bodyTop = Math.min(yPrice(candle.open), yPrice(candle.close));
+                const bodyHeight = Math.max(1, Math.abs(yPrice(candle.open) - yPrice(candle.close)));
+                ctx.fillStyle = color;
+                ctx.fillRect(x - bodyWidth / 2, bodyTop, bodyWidth, bodyHeight);
+            });
+        } else {
+            series.forEach((point, index) => {
+                const candle = point.candle;
+                const x = xAt(index);
+                ctx.strokeStyle = candle.close >= candle.open ? 'rgba(16,185,129,0.7)' : 'rgba(239,68,68,0.7)';
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(x, yPrice(candle.high));
+                ctx.lineTo(x, yPrice(candle.low));
+                ctx.stroke();
+            });
+            ctx.strokeStyle = 'rgba(226, 232, 240, 0.88)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            series.forEach((point, index) => {
+                const x = xAt(index);
+                const y = yPrice(point.candle.close);
+                if (index === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            });
+            ctx.stroke();
+        }
+
+        // Etiquetas de extremos
+        const extremes = pickExtremes(series);
+        extremes.forEach((extreme) => {
+            const point = series[extreme.index];
+            if (!point || !Number.isFinite(point.fng)) return;
+            const zone = zoneFor(point.fng);
+            const x = xAt(extreme.index);
+            const candle = point.candle;
+            const baseY = extreme.type === 'max' ? yPrice(candle.high) - 22 : yPrice(candle.low) + 15;
+            const text = `F&G ${Math.round(point.fng)}`;
+            ctx.font = 'bold 8.5px Segoe UI, sans-serif';
+            const textWidth = ctx.measureText(text).width;
+            const pillW = textWidth + 9;
+            const pillH = 13;
+            const px = clamp(x - pillW / 2, padL + 1, padL + plotW - pillW - 1);
+            const py = clamp(baseY, padT + 1, padT + plotH - pillH - 1);
+            ctx.fillStyle = 'rgba(11,14,20,0.92)';
+            roundRect(ctx, px, py, pillW, pillH, 3);
+            ctx.fill();
+            ctx.strokeStyle = zone.color;
+            ctx.lineWidth = 1;
+            roundRect(ctx, px, py, pillW, pillH, 3);
+            ctx.stroke();
+            ctx.fillStyle = zone.color;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(text, px + pillW / 2, py + pillH / 2);
+        });
+        ctx.textBaseline = 'alphabetic';
+
+        // Eje de precio derecho
+        ctx.font = '8.5px Segoe UI, sans-serif';
+        ctx.textAlign = 'left';
+        for (let i = 0; i <= 4; i += 1) {
+            const price = useLog && minPrice > 0
+                ? minPrice * Math.pow(maxPrice / minPrice, i / 4)
+                : minPrice + ((maxPrice - minPrice) * i / 4);
+            const y = yPrice(price);
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+            ctx.beginPath();
+            ctx.moveTo(padL + plotW, y);
+            ctx.lineTo(padL + plotW + 4, y);
+            ctx.stroke();
+            ctx.fillStyle = '#9ca3af';
+            ctx.fillText(fmtPrice(price), padL + plotW + 7, y + 3);
+        }
+
+        // Fechas
+        const longRange = state.range === '3y' || state.range === 'all';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#6b7280';
+        for (let i = 0; i <= 4; i += 1) {
+            const index = Math.min(n - 1, Math.round((n - 1) * i / 4));
+            ctx.fillText(formatAxisDate(series[index].date, longRange), xAt(index), height - 7);
+        }
+
+        // Crosshair
+        if (state.hoverIndex != null && series[state.hoverIndex]) {
+            const x = xAt(state.hoverIndex);
+            const point = series[state.hoverIndex];
+            ctx.strokeStyle = 'rgba(250, 204, 21, 0.8)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(x, padT);
+            ctx.lineTo(x, padT + plotH);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = zoneFor(point.fng).color;
+            ctx.beginPath();
+            ctx.arc(x, yPrice(point.candle.close), 3, 0, Math.PI * 2);
+            ctx.fill();
+        }
+    }
+
+    function tooltipHtml(point) {
+        const candle = point.candle;
+        const zone = zoneFor(point.fng);
+        return `<div class="p2fg-tt-date">${esc(formatLongDate(point.date))}</div>
+            <div class="p2fg-tt-grid">
+                <span>O</span><strong>${fmtPriceFull(candle.open)}</strong>
+                <span>H</span><strong>${fmtPriceFull(candle.high)}</strong>
+                <span>L</span><strong>${fmtPriceFull(candle.low)}</strong>
+                <span>C</span><strong>${fmtPriceFull(candle.close)}</strong>
+            </div>
+            <div class="p2fg-tt-fng" style="color:${zone.color};">F&G ${Math.round(point.fng)} · ${esc(zone.label)}</div>`;
+    }
+
+    function updateTooltip(index, x, y) {
+        if (!tooltip || !state.geometry) return;
+        const point = state.geometry.series[index];
+        if (!point) return;
+        tooltip.innerHTML = tooltipHtml(point);
+        tooltip.style.display = 'block';
+        const wrap = canvas.parentElement;
+        const wrapWidth = wrap ? wrap.clientWidth : 600;
+        const tooltipWidth = 190;
+        let left = x + 14;
+        if (left + tooltipWidth > wrapWidth - 4) left = Math.max(4, x - tooltipWidth - 14);
+        let top = y + 14;
+        if (top + 110 > canvas.clientHeight) top = Math.max(4, y - 110);
+        tooltip.style.left = left + 'px';
+        tooltip.style.top = top + 'px';
+    }
+
+    function handleCanvasMove(event) {
+        if (!state.geometry) return;
+        const rect = canvas.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        const geom = state.geometry;
+        if (x < geom.padL || x > geom.padL + geom.plotW || y < geom.padT || y > geom.padT + geom.plotH) {
+            clearHover();
+            return;
+        }
+        const index = clamp(Math.floor((x - geom.padL) / geom.plotW * geom.n), 0, geom.n - 1);
+        if (index !== state.hoverIndex) {
+            state.hoverIndex = index;
+            scheduleDraw();
+        }
+        updateTooltip(index, x, y);
+    }
+
+    // ------------------------------------------------------------------------
+    // Carga y render
+    // ------------------------------------------------------------------------
+    function renderAll() {
+        renderTop();
+        renderRanges();
+        state.visible = visibleSeries();
+        if (tooltip) tooltip.style.display = 'none';
+        state.hoverIndex = null;
+        scheduleDraw();
+    }
+
+    async function loadData(force) {
+        if (state.loading) return;
+        if (loadedOnce && !force && state.merged.length) {
+            renderAll();
+            return;
+        }
+        state.loading = true;
+        state.loadingStarted = Date.now();
+        setStatus('⏳ Cargando histórico completo de Fear & Greed y velas de BTC…', '#f59e0b');
+        const refresh = document.getElementById('p2fg-refresh');
+        if (refresh) {
+            refresh.disabled = true;
+            refresh.textContent = '⏳ Cargando…';
+        }
+
+        const [fngResult, btcResult] = await Promise.allSettled([fetchFearGreed(), fetchBtcHistory()]);
+        const errors = [];
+        if (fngResult.status === 'fulfilled') state.fng = fngResult.value;
+        else errors.push('Fear & Greed');
+        if (btcResult.status === 'fulfilled') state.btc = btcResult.value;
+        else errors.push('velas BTC');
+        state.merged = buildMerged();
+        state.loading = false;
+        loadedOnce = true;
+        if (refresh) {
+            refresh.disabled = false;
+            refresh.textContent = '🔄 Actualizar';
+        }
+
+        if (!state.merged.length) {
+            setStatus(`⚠️ No se pudo cruzar el histórico${errors.length ? ` (${errors.join(', ')})` : ''}. Revisa la conexión y reintenta.`, '#ef4444');
+            renderAll();
+            return;
+        }
+
+        const time = new Date().toLocaleTimeString('es-ES', { hour12: false });
+        const span = `${state.merged[0].date} → ${state.merged[state.merged.length - 1].date}`;
+        setStatus(
+            `✅ ${state.fng.length} registros F&G · ${state.btc.length} velas BTC · ${state.merged.length} días cruzados (${span}) · ${time}${errors.length ? ` · falló: ${errors.join(', ')}` : ''}`,
+            errors.length ? '#f59e0b' : '#10b981'
+        );
+        renderAll();
+    }
+
+    // ------------------------------------------------------------------------
+    // Construcción e inserción
+    // ------------------------------------------------------------------------
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        #p2-fear-greed-pro-widget { margin-bottom:16px; }
+        #p2-fear-greed-pro-widget .p2fg-card { background:#0b0e14; border:1px solid #1f2937; border-radius:10px; padding:14px; }
+        .p2fg-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; margin-bottom:12px; }
+        .p2fg-head h3 { margin:0; color:#f3f4f6; font-size:15px; }
+        .p2fg-head p { margin:3px 0 0; color:#9ca3af; font-size:10px; line-height:1.4; }
+        .p2fg-refresh { background:#1f2937; color:#d1d5db; border:1px solid #374151; border-radius:6px; padding:6px 10px; font-size:10px; font-weight:700; cursor:pointer; }
+        .p2fg-refresh:hover { border-color:#60a5fa; filter:brightness(1.15); }
+        .p2fg-refresh:disabled { opacity:.6; cursor:wait; }
+        .p2fg-top { display:grid; grid-template-columns:250px 1fr; gap:10px; margin-bottom:12px; }
+        .p2fg-gauge-card { background:#111827; border:1px solid #1f2937; border-radius:9px; padding:9px; display:flex; flex-direction:column; justify-content:center; }
+        .p2fg-kicker { font-size:8px; color:#9ca3af; text-transform:uppercase; letter-spacing:.08em; font-weight:700; text-align:center; }
+        .p2fg-gauge-wrap { position:relative; margin-top:2px; }
+        .p2fg-gauge-wrap svg { width:100%; height:auto; display:block; }
+        .p2fg-gauge-center { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; pointer-events:none; padding-top:34px; }
+        .p2fg-gauge-value { font-size:27px; font-weight:800; line-height:1; }
+        .p2fg-gauge-label { font-size:8px; color:#d1d5db; margin-top:3px; text-transform:uppercase; letter-spacing:.04em; }
+        .p2fg-gauge-date { font-size:8px; color:#6b7280; text-align:center; margin-top:2px; }
+        .p2fg-mini-grid { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; }
+        .p2fg-mini { background:#111827; border:1px solid #1f2937; border-radius:8px; padding:9px; min-height:92px; display:flex; flex-direction:column; justify-content:center; }
+        .p2fg-mini-label { font-size:8.5px; color:#9ca3af; text-transform:uppercase; letter-spacing:.04em; }
+        .p2fg-mini-value { font-size:20px; font-weight:800; margin-top:3px; display:flex; align-items:center; gap:5px; }
+        .p2fg-mini-dot { width:6px; height:6px; border-radius:50%; display:inline-block; }
+        .p2fg-mini-sub { font-size:8.5px; color:#9ca3af; margin-top:4px; line-height:1.35; }
+        .p2fg-ranges { display:flex; gap:5px; flex-wrap:wrap; margin-bottom:8px; }
+        .p2fg-range { background:#151924; color:#d1d5db; border:1px solid #374151; border-radius:5px; padding:5px 10px; font-size:10px; font-weight:700; cursor:pointer; }
+        .p2fg-range:hover { border-color:#60a5fa; }
+        .p2fg-range.is-active { background:#facc15; color:#000; border-color:#facc15; }
+        .p2fg-status { font-size:9px; color:#9ca3af; margin-bottom:6px; line-height:1.35; }
+        .p2fg-chart-wrap { position:relative; background:#090d16; border:1px solid #1f2937; border-radius:8px; padding:2px; }
+        #p2fg-canvas { display:block; width:100%; height:340px; cursor:crosshair; }
+        .p2fg-tooltip { display:none; position:absolute; z-index:5; width:190px; background:rgba(11,14,20,0.97); border:1px solid #facc15; border-radius:6px; padding:7px 8px; color:#e5e7eb; font-size:9px; line-height:1.45; box-shadow:0 8px 22px rgba(0,0,0,.65); pointer-events:none; }
+        .p2fg-tt-date { font-weight:700; color:#fff; font-size:9.5px; margin-bottom:4px; }
+        .p2fg-tt-grid { display:grid; grid-template-columns:14px 1fr; gap:1px 4px; font-size:8.5px; }
+        .p2fg-tt-grid span { color:#6b7280; }
+        .p2fg-tt-grid strong { color:#e5e7eb; font-weight:600; }
+        .p2fg-tt-fng { margin-top:5px; padding-top:4px; border-top:1px solid #1f2937; font-weight:700; }
+        .p2fg-legend { display:flex; gap:10px; flex-wrap:wrap; margin-top:8px; font-size:8.5px; color:#9ca3af; }
+        .p2fg-legend span { display:inline-flex; align-items:center; gap:4px; }
+        .p2fg-legend i { width:7px; height:7px; border-radius:2px; display:inline-block; }
+        @media (max-width: 1100px) {
+            .p2fg-top { grid-template-columns:1fr; }
+            .p2fg-mini-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
+        }
+        @media (max-width: 640px) {
+            .p2fg-mini-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+            #p2fg-canvas { height:300px; }
+            .p2fg-head h3 { font-size:13px; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    function buildWidget() {
+        const element = document.createElement('div');
+        element.id = WIDGET_ID;
+        element.setAttribute('aria-label', 'Índice de miedo y codicia y precio de BTC');
+        element.innerHTML = `
+            <div class="p2fg-card">
+                <div class="p2fg-head">
+                    <div>
+                        <h3>🧭 Índice de Miedo y Codicia + Precio de BTC <span style="color:#10b981;font-size:10px;">(En Vivo)</span></h3>
+                        <p>Histórico completo, velas BTC y zonas de sentimiento. Cambia el rango sin volver a consultar las APIs.</p>
+                    </div>
+                    <button type="button" id="p2fg-refresh" class="p2fg-refresh">🔄 Actualizar</button>
+                </div>
+                <div id="p2fg-top" class="p2fg-top"></div>
+                <div id="p2fg-ranges" class="p2fg-ranges">
+                    ${RANGES.map((range) => `<button type="button" class="p2fg-range${range.id === '90d' ? ' is-active' : ''}" data-p2fg-range="${range.id}" aria-pressed="${range.id === '90d'}">${range.label}</button>`).join('')}
+                </div>
+                <div id="p2fg-status" class="p2fg-status">Esperando histórico de Fear &amp; Greed y velas de BTC…</div>
+                <div class="p2fg-chart-wrap">
+                    <canvas id="p2fg-canvas" role="img" aria-label="Gráfico de miedo y codicia con velas de BTC"></canvas>
+                    <div id="p2fg-tooltip" class="p2fg-tooltip"></div>
+                </div>
+                <div class="p2fg-legend">
+                    <span><i style="background:#dc2626;"></i>Miedo extremo 0–24</span>
+                    <span><i style="background:#f97316;"></i>Miedo 25–44</span>
+                    <span><i style="background:#eab308;"></i>Neutral 45–55</span>
+                    <span><i style="background:#22c55e;"></i>Codicia 56–74</span>
+                    <span><i style="background:#10b981;"></i>Codicia extrema 75–100</span>
+                    <span><i style="background:#10b981;"></i>Velas de BTC</span>
+                    <span>Etiquetas: sentimiento en máximos y mínimos</span>
+                </div>
+            </div>`;
+        return element;
+    }
+
+    function bindEvents() {
+        canvas = document.getElementById('p2fg-canvas');
+        ctx = canvas ? canvas.getContext('2d') : null;
+        tooltip = document.getElementById('p2fg-tooltip');
+
+        const refresh = document.getElementById('p2fg-refresh');
+        if (refresh) refresh.addEventListener('click', () => loadData(true));
+
+        document.querySelectorAll('[data-p2fg-range]').forEach((button) => {
+            button.addEventListener('click', () => {
+                const range = button.getAttribute('data-p2fg-range');
+                if (!RANGES.some((item) => item.id === range)) return;
+                state.range = range;
+                state.hoverIndex = null;
+                if (tooltip) tooltip.style.display = 'none';
+                renderRanges();
+                state.visible = visibleSeries();
+                scheduleDraw();
+            });
+        });
+
+        if (canvas) {
+            canvas.addEventListener('mousemove', handleCanvasMove);
+            canvas.addEventListener('mouseleave', clearHover);
+        }
+
+        if (typeof ResizeObserver === 'function' && widget) {
+            resizeObserver = new ResizeObserver(() => scheduleDraw());
+            resizeObserver.observe(widget);
+            const wrap = widget.querySelector('.p2fg-chart-wrap');
+            if (wrap) resizeObserver.observe(wrap);
+        }
+        window.addEventListener('resize', scheduleDraw);
+    }
+
+    function ensureMounted() {
+        const cbbi = document.getElementById('cbbi-sentiment-card');
+        if (!cbbi) return false;
+        if (document.getElementById(WIDGET_ID)) return true;
+        cbbi.insertAdjacentElement('beforebegin', widget);
+        bindEvents();
+        loadData(false);
+        return true;
+    }
+
+    function cleanup() {
+        const old = document.getElementById(WIDGET_ID);
+        if (old) old.remove();
+        const oldStyle = document.getElementById(STYLE_ID);
+        if (oldStyle) oldStyle.remove();
+        if (mutationObserver) {
+            mutationObserver.disconnect();
+            mutationObserver = null;
+        }
+        if (resizeObserver) {
+            resizeObserver.disconnect();
+            resizeObserver = null;
+        }
+        canvas = null;
+        ctx = null;
+        tooltip = null;
+    }
+
+    function init() {
+        cleanup();
+        document.head.appendChild(style);
+        widget = buildWidget();
+        if (ensureMounted()) return;
+        mutationObserver = new MutationObserver(() => {
+            if (ensureMounted() && mutationObserver) {
+                mutationObserver.disconnect();
+                mutationObserver = null;
+            }
+        });
+        const target = document.getElementById('panel-market') || document.body;
+        mutationObserver.observe(target, { childList: true, subtree: true });
+    }
+
+    window.Panel2FearGreedPro = Object.freeze({
+        refresh: () => loadData(true),
+        setRange: (range) => {
+            if (RANGES.some((item) => item.id === range)) {
+                state.range = range;
+                renderRanges();
+                state.visible = visibleSeries();
+                scheduleDraw();
+            }
+        },
+        getSummary: () => ({
+            range: state.range,
+            fng: state.fng.length,
+            btc: state.btc.length,
+            merged: state.merged.length,
+            visible: state.visible.length,
+            status: (document.getElementById('p2fg-status') || {}).textContent || ''
+        })
+    });
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init, { once: true });
+    } else {
+        init();
+    }
+})();
