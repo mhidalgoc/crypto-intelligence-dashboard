@@ -19385,14 +19385,14 @@
 })();
 
 // ============================================================================
-// PANEL 8 AUTO-INYECTABLE: MANUAL COMPLETO DEL DASHBOARD (PDF)
-// Panel real en la barra lateral (índice 08) y acceso desde el dock.
+// PANEL 9 AUTO-INYECTABLE: MANUAL COMPLETO DEL DASHBOARD (PDF)
+// Panel real en la barra lateral (índice 09) y acceso desde el dock.
 // Incrusta manual-dashboard.pdf con descarga y apertura en pestaña nueva.
 // No modifica otros módulos: solo añade panel, nav, dock y estilos.
 
 // ============================================================================
-// PANEL 8 AUTO-INYECTABLE: MANUAL COMPLETO DEL DASHBOARD (PDF)
-// Panel real en la barra lateral (índice 08) y acceso desde el dock.
+// PANEL 9 AUTO-INYECTABLE: MANUAL COMPLETO DEL DASHBOARD (PDF)
+// Panel real en la barra lateral (índice 09) y acceso desde el dock.
 // Incrusta manual-dashboard.pdf con descarga y apertura en pestaña nueva.
 // No modifica otros módulos: solo añade panel, nav, dock y estilos.
 // ============================================================================
@@ -19431,7 +19431,7 @@
     section.innerHTML = `
         <header class="section-heading">
             <div class="section-heading-copy">
-                <div class="eyebrow"><span class="live-dot"></span> Panel 08 / Documentación</div>
+                <div class="eyebrow"><span class="live-dot"></span> Panel 09 / Documentación</div>
                 <h2 id="manual-title">Manual completo del dashboard</h2>
                 <p>Instructivo detallado de cada panel, pestaña, módulo, botón y fuente de datos.</p>
             </div>
@@ -19456,7 +19456,7 @@
                 <iframe id="manual-frame" title="Manual completo del Crypto Intelligence Dashboard" data-loaded="0"></iframe>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;font-size:9.5px;color:#6b7280;line-height:1.5;">
-                <span>📘 Cubre: paneles 01–08, Playbook, Reglas de Oro, Radar de Ciclo, Rainbow Chart y todos los módulos del dock.</span>
+                <span>📘 Cubre: paneles 01–09, Playbook, Reglas de Oro, DeFi &amp; Yields, Radar de Ciclo, Rainbow Chart y todos los módulos del dock.</span>
             </div>
         </div>
     `;
@@ -19488,7 +19488,7 @@
         a.href = '#panel-manual';
         a.setAttribute('data-panel-target', 'panel-manual');
         a.innerHTML = `
-            <span class="nav-index">08</span>
+            <span class="nav-index">09</span>
             <span class="nav-icon"><i data-lucide="book-open"></i></span>
             <span class="nav-copy"><strong>Manual</strong><small>Guía completa en PDF</small></span>
             <i class="nav-chevron" data-lucide="chevron-right"></i>`;
@@ -21912,4 +21912,986 @@
     } else {
         init();
     }
+})();
+
+// ============================================================================
+// PANEL 08 · SUITE DEFI, LIQUIDEZ CONCENTRADA Y RIESGO
+// Modal #panel8-defi-modal con 4 pestañas. Acceso desde sidebar 08 y dock.
+// No modifica otros módulos: solo añade modal, overlay, nav, dock y estilos.
+// ============================================================================
+(function initPanel8DefiModule() {
+    const MODAL_ID = 'panel8-defi-modal';
+    const OVERLAY_ID = 'panel8-defi-overlay';
+    const STYLE_ID = 'p8-defi-style';
+    const POSITIONS_KEY = 'crypto_panel8_defi_positions_v1';
+    const CHECKLIST_KEY = 'crypto_panel8_defi_checklist_v1';
+
+    const state = {
+        pools: [],
+        poolsAt: 0,
+        loadingPools: false,
+        poolError: null,
+        chain: 'Todas',
+        type: 'all',
+        minTvl: 5000000,
+        search: '',
+        activeTab: 'pools',
+        range: { price: 100, capital: 10000, apy: 25, allocation: 100, min: 80, max: 120 },
+        positions: loadPositions(),
+        checklist: loadChecklist()
+    };
+
+    let modal = null;
+    let overlay = null;
+    let canvas = null;
+    let poolRequestId = 0;
+
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
+    }
+
+    function num(value) {
+        if (value === null || value === undefined || value === '') return null;
+        const n = Number(value);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function clamp(value, min, max) {
+        return Math.min(Math.max(value, min), max);
+    }
+
+    function uid(prefix) {
+        return prefix + '-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    }
+
+    function fmtUsd(value) {
+        const n = num(value);
+        if (n == null) return '—';
+        const sign = n < 0 ? '-' : '';
+        const abs = Math.abs(n);
+        if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+        if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
+        if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
+        return `${sign}$${abs.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+    }
+
+    function fmtPct(value, digits = 2) {
+        const n = num(value);
+        if (n == null) return '—';
+        return `${n >= 0 ? '+' : ''}${n.toFixed(digits)}%`;
+    }
+
+    function fmtApy(value) {
+        const n = num(value);
+        if (n == null) return '—';
+        return `${n.toFixed(2)}%`;
+    }
+
+    function fmtPrice(value) {
+        const n = num(value);
+        if (n == null) return '—';
+        if (n >= 1000) return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+        if (n >= 1) return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 4 });
+        return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 8 });
+    }
+
+    // ------------------------------------------------------------------------
+    // Persistencia
+    // ------------------------------------------------------------------------
+    function loadPositions() {
+        try {
+            const raw = localStorage.getItem(POSITIONS_KEY);
+            if (!raw) return [];
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed.filter((item) => item && item.pair) : [];
+        } catch (error) {
+            return [];
+        }
+    }
+
+    function savePositions() {
+        try { localStorage.setItem(POSITIONS_KEY, JSON.stringify(state.positions)); } catch (error) { /* almacenamiento no disponible */ }
+    }
+
+    function loadChecklist() {
+        try {
+            const raw = sessionStorage.getItem(CHECKLIST_KEY);
+            if (!raw) return {};
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === 'object' ? parsed : {};
+        } catch (error) {
+            return {};
+        }
+    }
+
+    function saveChecklist() {
+        try { sessionStorage.setItem(CHECKLIST_KEY, JSON.stringify(state.checklist)); } catch (error) { /* almacenamiento no disponible */ }
+    }
+
+    // ------------------------------------------------------------------------
+    // Red
+    // ------------------------------------------------------------------------
+    async function fetchJson(url, timeoutMs = 30000) {
+        const attempts = [url];
+        try {
+            const local = typeof window.QuantLocalProxy === 'function' ? window.QuantLocalProxy(url) : null;
+            if (local) attempts.push(local);
+        } catch (error) { /* sin proxy */ }
+        attempts.push('https://api.allorigins.win/raw?url=' + encodeURIComponent(url));
+        let lastError = null;
+        for (const target of attempts) {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const response = await fetch(target, { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                return await response.json();
+            } catch (error) {
+                lastError = error;
+            } finally {
+                window.clearTimeout(timer);
+            }
+        }
+        throw lastError || new Error('Sin respuesta');
+    }
+
+    async function loadPools(force) {
+        if (state.loadingPools) return;
+        if (!force && state.pools.length && (Date.now() - state.poolsAt) < 300000) {
+            renderPools();
+            return;
+        }
+        const requestId = ++poolRequestId;
+        state.loadingPools = true;
+        const status = document.getElementById('p8-pools-status');
+        const refresh = document.getElementById('p8-refresh-pools');
+        if (status) {
+            status.textContent = '⏳ Descargando pools y yields de DefiLlama…';
+            status.style.color = '#f59e0b';
+        }
+        if (refresh) {
+            refresh.disabled = true;
+            refresh.textContent = '⏳ Cargando…';
+        }
+        try {
+            const data = await fetchJson('https://yields.llama.fi/pools', 40000);
+            if (requestId !== poolRequestId) return;
+            const rows = data && Array.isArray(data.data) ? data.data : [];
+            if (!rows.length) throw new Error('DefiLlama devolvió una lista vacía');
+            state.pools = rows.filter((pool) => pool && pool.symbol && Number.isFinite(Number(pool.tvlUsd)));
+            state.poolsAt = Date.now();
+            state.poolError = null;
+            renderPools();
+            if (status) {
+                status.textContent = `✅ ${state.pools.length.toLocaleString('en-US')} pools de DefiLlama · actualizado ${new Date().toLocaleTimeString('es-ES', { hour12: false })}`;
+                status.style.color = '#10b981';
+            }
+        } catch (error) {
+            state.poolError = error;
+            if (status) {
+                status.textContent = `⚠️ No se pudo cargar DefiLlama: ${error.message}. Pulsa Actualizar para reintentar.`;
+                status.style.color = '#ef4444';
+            }
+            const body = document.getElementById('p8-pools-body');
+            if (body) body.innerHTML = `<tr><td colspan="7" style="padding:18px;text-align:center;color:#fca5a5;">No se pudo cargar DefiLlama. Revisa la conexión y pulsa «Actualizar pools».</td></tr>`;
+        } finally {
+            state.loadingPools = false;
+            if (refresh) {
+                refresh.disabled = false;
+                refresh.textContent = '🔄 Actualizar pools';
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pestaña 1 · Pools
+    // ------------------------------------------------------------------------
+    function chainMatches(pool) {
+        if (state.chain === 'Todas') return true;
+        const chain = String(pool.chain || '').toLowerCase();
+        if (state.chain === 'BSC') return chain === 'bsc' || chain === 'binance';
+        return chain === state.chain.toLowerCase();
+    }
+
+    function filteredPools() {
+        const search = state.search.trim().toLowerCase();
+        return state.pools
+            .filter((pool) => pool.outlier !== true)
+            .filter((pool) => {
+                const apy = num(pool.apy);
+                const base = num(pool.apyBase);
+                return apy != null && apy > 0 && apy <= 1000 && base != null && base > 0 && base <= 500;
+            })
+            .filter((pool) => Number(pool.tvlUsd) >= state.minTvl)
+            .filter((pool) => chainMatches(pool))
+            .filter((pool) => {
+                if (state.type === 'stable') return pool.stablecoin === true;
+                if (state.type === 'volatile') return pool.stablecoin === false;
+                return true;
+            })
+            .filter((pool) => {
+                if (!search) return true;
+                return `${pool.symbol || ''} ${pool.project || ''}`.toLowerCase().includes(search);
+            })
+            .sort((a, b) => (num(b.apyBase) || 0) - (num(a.apyBase) || 0))
+            .slice(0, 40);
+    }
+
+    function qualityLabel(pool) {
+        const base = num(pool.apyBase) || 0;
+        const reward = num(pool.apyReward) || 0;
+        if (base > reward) return { label: '✅ Yield Sostenible', color: '#10b981' };
+        if (reward > base * 2) return { label: '⚠️ Dependiente de Incentivos', color: '#f59e0b' };
+        return { label: '⚖️ Mixto', color: '#9ca3af' };
+    }
+
+    function renderPools() {
+        const body = document.getElementById('p8-pools-body');
+        const count = document.getElementById('p8-pools-count');
+        if (!body) return;
+        if (!state.pools.length) {
+            body.innerHTML = `<tr><td colspan="7" style="padding:18px;text-align:center;color:#9ca3af;">Sin datos de pools todavía. Pulsa «Actualizar pools».</td></tr>`;
+            if (count) count.textContent = '0 pools';
+            return;
+        }
+        const rows = filteredPools();
+        if (count) count.textContent = `${rows.length} de ${state.pools.length.toLocaleString('en-US')} pools`;
+        if (!rows.length) {
+            body.innerHTML = `<tr><td colspan="7" style="padding:18px;text-align:center;color:#9ca3af;">No hay pools con estos filtros. Prueba a bajar el TVL mínimo o limpiar la búsqueda.</td></tr>`;
+            return;
+        }
+        body.innerHTML = rows.map((pool) => {
+            const trend7 = num(pool.apyPct7D);
+            const trend30 = num(pool.apyPct30D);
+            const dropAlert = trend7 != null && trend7 <= -30;
+            const trendColor = trend7 == null ? '#6b7280' : (trend7 <= -30 ? '#ef4444' : (trend7 < 0 ? '#f59e0b' : '#10b981'));
+            const quality = qualityLabel(pool);
+            return `<tr style="border-bottom:1px solid #1f2937;${dropAlert ? 'background:rgba(239,68,68,0.06);' : ''}">
+                <td style="padding:7px;">
+                    <div style="font-weight:700;color:#fff;">${esc(pool.project || '—')}</div>
+                    <div style="font-size:9px;color:#9ca3af;">${esc(pool.chain || '—')} · <span style="color:#60a5fa;">${esc(pool.symbol || '—')}</span></div>
+                </td>
+                <td style="padding:7px;color:#e5e7eb;">${fmtUsd(pool.tvlUsd)}
+                    <div style="font-size:8.5px;color:${trendColor};">
+                        ${trend7 == null ? '—' : `7d ${fmtPct(trend7, 1)}`}
+                        ${trend30 == null ? '' : ` · 30d ${fmtPct(trend30, 1)}`}
+                        ${dropAlert ? ' ⚠️' : ''}
+                    </div>
+                </td>
+                <td style="padding:7px;color:#10b981;font-weight:700;">${fmtApy(pool.apyBase)}</td>
+                <td style="padding:7px;color:#f59e0b;font-weight:700;">${fmtApy(pool.apyReward)}</td>
+                <td style="padding:7px;color:#fff;font-weight:800;">${fmtApy(pool.apy)}</td>
+                <td style="padding:7px;"><span style="color:${quality.color};font-size:9px;font-weight:700;">${quality.label}</span></td>
+                <td style="padding:7px;color:#9ca3af;font-size:9px;">${pool.stablecoin ? 'Stable' : 'Volátil'}${pool.ilRisk ? ` · IL ${esc(pool.ilRisk)}` : ''}</td>
+            </tr>`;
+        }).join('');
+    }
+
+    function bindPoolFilters() {
+        const chain = document.getElementById('p8-chain');
+        const type = document.getElementById('p8-type');
+        const tvl = document.getElementById('p8-tvl-filter');
+        const search = document.getElementById('p8-search');
+        if (chain) chain.addEventListener('change', () => { state.chain = chain.value; renderPools(); });
+        if (type) type.addEventListener('change', () => { state.type = type.value; renderPools(); });
+        if (tvl) tvl.addEventListener('change', () => { state.minTvl = Number(tvl.value) || 1000000; renderPools(); });
+        if (search) search.addEventListener('input', () => { state.search = search.value; renderPools(); });
+        const refresh = document.getElementById('p8-refresh-pools');
+        if (refresh) refresh.addEventListener('click', () => loadPools(true));
+    }
+
+    // ------------------------------------------------------------------------
+    // Pestaña 2 · Rangos e IL
+    // ------------------------------------------------------------------------
+    const HORIZONS = {
+        short: 0.08,
+        medium: 0.20,
+        long: 0.50
+    };
+
+    function applyHorizon(id) {
+        const pct = HORIZONS[id];
+        const price = num(document.getElementById('p8-price')?.value);
+        if (!pct || !price) return;
+        const minInput = document.getElementById('p8-min');
+        const maxInput = document.getElementById('p8-max');
+        if (minInput) minInput.value = (price * (1 - pct)).toFixed(4);
+        if (maxInput) maxInput.value = (price * (1 + pct)).toFixed(4);
+        document.querySelectorAll('[data-p8-horizon]').forEach((button) => {
+            const active = button.getAttribute('data-p8-horizon') === id;
+            button.classList.toggle('is-active', active);
+        });
+        calculateRange();
+    }
+
+    function calculateRange() {
+        const summary = document.getElementById('p8-range-summary');
+        const note = document.getElementById('p8-range-note');
+        const body = document.getElementById('p8-il-body');
+        if (!summary || !body) return;
+        const price = num(document.getElementById('p8-price')?.value);
+        const capital = num(document.getElementById('p8-capital')?.value);
+        const apy = num(document.getElementById('p8-apy')?.value);
+        const allocation = clamp(num(document.getElementById('p8-alloc')?.value) || 100, 1, 100);
+        const min = num(document.getElementById('p8-min')?.value);
+        const max = num(document.getElementById('p8-max')?.value);
+
+        if (!price || price <= 0 || !capital || capital <= 0 || !min || !max || min <= 0 || max <= min) {
+            summary.innerHTML = '<div style="color:#ef4444;font-size:11px;">Revisa los valores: precio y capital mayores que 0, y rango máximo mayor que el mínimo.</div>';
+            body.innerHTML = '';
+            if (note) note.textContent = '';
+            return;
+        }
+
+        const deployed = capital * (allocation / 100);
+        const sqrtP = Math.sqrt(price);
+        const sqrtA = Math.sqrt(min);
+        const sqrtB = Math.sqrt(max);
+        let liquidity;
+        let amount0;
+        let amount1;
+
+        if (price <= min) {
+            amount0 = deployed / price;
+            amount1 = 0;
+            liquidity = amount0 / Math.max((1 / sqrtA) - (1 / sqrtB), 1e-12);
+        } else if (price >= max) {
+            amount0 = 0;
+            amount1 = deployed;
+            liquidity = amount1 / Math.max(sqrtB - sqrtA, 1e-12);
+        } else {
+            const denom = price * ((1 / sqrtP) - (1 / sqrtB)) + (sqrtP - sqrtA);
+            liquidity = deployed / Math.max(denom, 1e-12);
+            amount0 = liquidity * ((1 / sqrtP) - (1 / sqrtB));
+            amount1 = liquidity * (sqrtP - sqrtA);
+        }
+
+        const fullLiquidity = deployed / (2 * sqrtP);
+        const inside = price > min && price < max;
+        const efficiency = inside ? (liquidity / Math.max(fullLiquidity, 1e-12)) : null;
+        const inRange = price > min && price < max;
+        const dailyFees = deployed * ((apy || 0) / 100) / 365;
+        const initialValue = amount0 * price + amount1;
+
+        summary.innerHTML = `
+            <div class="p8-result-grid">
+                <div><span>Capital desplegado</span><strong>${fmtUsd(deployed)}</strong><small>${allocation}% de ${fmtUsd(capital)}</small></div>
+                <div><span>Eficiencia de capital</span><strong style="color:#10b981;">${efficiency == null ? '—' : efficiency.toFixed(2) + 'x'}</strong><small>vs. rango completo</small></div>
+                <div><span>Salida arriba (100% stable)</span><strong>${fmtPrice(max)}</strong><small>${fmtPct(((max / price) - 1) * 100, 1)} desde actual</small></div>
+                <div><span>Salida abajo (100% volátil)</span><strong>${fmtPrice(min)}</strong><small>${fmtPct(((min / price) - 1) * 100, 1)} desde actual</small></div>
+                <div><span>Activo volátil al entrar</span><strong>${amount0.toLocaleString('en-US', { maximumFractionDigits: 4 })}</strong><small>${fmtUsd(amount0 * price)}</small></div>
+                <div><span>Stable al entrar</span><strong>${amount1.toLocaleString('en-US', { maximumFractionDigits: 2 })}</strong><small>${fmtUsd(amount1)}</small></div>
+            </div>
+            <div class="p8-range-info">
+                ${inRange ? '🟢 Precio actual dentro del rango.' : '⚠️ Precio actual fuera del rango: la posición estaría 100% en un solo activo.'}
+                ${dailyFees > 0 ? ` · Fees estimados: ${fmtUsd(dailyFees)}/día con ${apy}% APY.` : ''}
+                ${initialValue ? ` · Valor inicial: ${fmtUsd(initialValue)}.` : ''}
+            </div>`;
+        if (note) note.textContent = inRange ? '' : 'Ajusta el rango para que incluya el precio actual si quieres medir la eficiencia de capital.';
+
+        const scenarios = [-50, -30, -15, 15, 30, 50, 100];
+        body.innerHTML = scenarios.map((delta) => {
+            const scenarioPrice = price * (1 + delta / 100);
+            let poolValue;
+            if (scenarioPrice <= min) poolValue = amount0 * scenarioPrice;
+            else if (scenarioPrice >= max) poolValue = amount1;
+            else {
+                const sp = Math.sqrt(scenarioPrice);
+                poolValue = (liquidity * ((1 / sp) - (1 / sqrtB)) * scenarioPrice) + liquidity * (sp - sqrtA);
+            }
+            const holdValue = amount0 * scenarioPrice + amount1;
+            const il = poolValue - holdValue;
+            const ilPct = holdValue > 0 ? (il / holdValue) * 100 : 0;
+            const breakEvenDays = il < 0 && dailyFees > 0 ? Math.ceil(Math.abs(il) / dailyFees) : 0;
+            const ilColor = il < 0 ? '#ef4444' : '#10b981';
+            return `<tr style="border-bottom:1px solid #1f2937;">
+                <td style="padding:6px;color:${delta >= 0 ? '#10b981' : '#ef4444'};font-weight:700;">${delta > 0 ? '+' : ''}${delta}%</td>
+                <td style="padding:6px;color:#e5e7eb;">${fmtPrice(scenarioPrice)}</td>
+                <td style="padding:6px;color:#e5e7eb;">${fmtUsd(poolValue)}</td>
+                <td style="padding:6px;color:#9ca3af;">${fmtUsd(holdValue)}</td>
+                <td style="padding:6px;color:${ilColor};font-weight:700;">${fmtUsd(il)}</td>
+                <td style="padding:6px;color:${ilColor};font-weight:700;">${fmtPct(ilPct, 2)}</td>
+                <td style="padding:6px;color:#f59e0b;">${il < 0 ? (breakEvenDays ? `${breakEvenDays} días` : '∞') : '—'}</td>
+            </tr>`;
+        }).join('');
+    }
+
+    function bindRangeCalculator() {
+        ['p8-price', 'p8-capital', 'p8-apy', 'p8-alloc', 'p8-min', 'p8-max'].forEach((id) => {
+            const input = document.getElementById(id);
+            if (input) input.addEventListener('input', () => {
+                if (['p8-price', 'p8-min', 'p8-max'].includes(id)) {
+                    document.querySelectorAll('[data-p8-horizon]').forEach((button) => button.classList.remove('is-active'));
+                }
+                calculateRange();
+            });
+        });
+        document.querySelectorAll('[data-p8-horizon]').forEach((button) => {
+            button.addEventListener('click', () => applyHorizon(button.getAttribute('data-p8-horizon')));
+        });
+        applyHorizon('medium');
+    }
+
+    // ------------------------------------------------------------------------
+    // Pestaña 3 · Eficiencia, riesgo y checklist
+    // ------------------------------------------------------------------------
+    const CHECK_ITEMS = [
+        { id: 'audit', label: 'Auditoría activa y contrato verificado.' },
+        { id: 'age', label: 'Protocolo con más de 1 año de antigüedad.' },
+        { id: 'tvl', label: 'TVL superior a $10M.' },
+        { id: 'organic', label: 'Yield mayoritariamente orgánico (fees reales).' },
+        { id: 'unlock', label: 'Sin desbloqueo masivo o riesgo de gobernanza inminente.' }
+    ];
+
+    function calculateEfficiency() {
+        const volume = num(document.getElementById('p8-volume')?.value);
+        const tvl = num(document.getElementById('p8-tvl')?.value);
+        const fee = num(document.getElementById('p8-fee')?.value);
+        const aprEl = document.getElementById('p8-eff-apr');
+        const ratioEl = document.getElementById('p8-eff-ratio');
+        const labelEl = document.getElementById('p8-eff-label');
+        if (!aprEl) return;
+        if (!volume || !tvl || volume <= 0 || tvl <= 0 || fee == null) {
+            aprEl.textContent = '—';
+            if (ratioEl) ratioEl.textContent = '—';
+            if (labelEl) labelEl.textContent = '';
+            return;
+        }
+        const ratio = (volume / tvl) * 100;
+        const apr = (volume * (fee / 100) / tvl) * 365 * 100;
+        let label = '⚠️ Estancado';
+        let color = '#ef4444';
+        if (ratio > 50) { label = '🔥 Máquina de Fees'; color = '#10b981'; }
+        else if (ratio >= 15) { label = '✅ Sano'; color = '#f59e0b'; }
+        aprEl.textContent = `${apr.toFixed(2)}%`;
+        aprEl.style.color = color;
+        if (ratioEl) ratioEl.textContent = `${ratio.toFixed(1)}%`;
+        if (labelEl) {
+            labelEl.textContent = label;
+            labelEl.style.color = color;
+        }
+    }
+
+    function renderChecklist() {
+        const box = document.getElementById('p8-checklist');
+        const scoreEl = document.getElementById('p8-check-score');
+        const labelEl = document.getElementById('p8-check-label');
+        if (!box) return;
+        box.innerHTML = CHECK_ITEMS.map((item) => `
+            <label class="p8-check-item">
+                <input type="checkbox" data-p8-check="${item.id}" ${state.checklist[item.id] ? 'checked' : ''} />
+                <span>${esc(item.label)}</span>
+            </label>`).join('');
+        box.querySelectorAll('[data-p8-check]').forEach((input) => {
+            input.addEventListener('change', () => {
+                state.checklist[input.getAttribute('data-p8-check')] = input.checked;
+                saveChecklist();
+                updateCheckScore();
+            });
+        });
+        updateCheckScore();
+    }
+
+    function updateCheckScore() {
+        const checked = CHECK_ITEMS.filter((item) => Boolean(state.checklist[item.id])).length;
+        const score = Math.round((checked / CHECK_ITEMS.length) * 100);
+        const scoreEl = document.getElementById('p8-check-score');
+        const labelEl = document.getElementById('p8-check-label');
+        if (scoreEl) {
+            scoreEl.textContent = `${score}%`;
+            scoreEl.style.color = score >= 80 ? '#10b981' : (score >= 40 ? '#f59e0b' : '#ef4444');
+        }
+        if (labelEl) {
+            labelEl.textContent = score >= 80 ? '🟢 Bajo riesgo' : (score >= 40 ? '🟡 Precaución' : '🔴 Alto riesgo');
+            labelEl.style.color = score >= 80 ? '#10b981' : (score >= 40 ? '#f59e0b' : '#ef4444');
+        }
+        return score;
+    }
+
+    function bindRiskTab() {
+        ['p8-volume', 'p8-tvl', 'p8-fee'].forEach((id) => {
+            const input = document.getElementById(id);
+            if (input) input.addEventListener('input', calculateEfficiency);
+            if (input) input.addEventListener('change', calculateEfficiency);
+        });
+        calculateEfficiency();
+        renderChecklist();
+        const reset = document.getElementById('p8-check-reset');
+        if (reset) reset.addEventListener('click', () => {
+            state.checklist = {};
+            saveChecklist();
+            renderChecklist();
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // Pestaña 4 · Posiciones y enlaces
+    // ------------------------------------------------------------------------
+    function renderPositions() {
+        const body = document.getElementById('p8-pos-body');
+        const summary = document.getElementById('p8-pos-summary');
+        if (!body) return;
+        if (!state.positions.length) {
+            body.innerHTML = '<tr><td colspan="7" style="padding:16px;text-align:center;color:#9ca3af;">Sin posiciones registradas. Añade tu primera posición DeFi.</td></tr>';
+            if (summary) summary.textContent = '';
+            return;
+        }
+        const totalCapital = state.positions.reduce((sum, item) => sum + (num(item.capital) || 0), 0);
+        const totalFees = state.positions.reduce((sum, item) => sum + (num(item.fees) || 0), 0);
+        const roi = totalCapital > 0 ? (totalFees / totalCapital) * 100 : null;
+        if (summary) summary.textContent = `Capital: ${fmtUsd(totalCapital)} · Fees: ${fmtUsd(totalFees)} · ROI: ${fmtPct(roi)}`;
+        body.innerHTML = state.positions.map((item) => {
+            const capital = num(item.capital) || 0;
+            const fees = num(item.fees) || 0;
+            const itemRoi = capital > 0 ? (fees / capital) * 100 : null;
+            return `<tr style="border-bottom:1px solid #1f2937;">
+                <td style="padding:7px;font-weight:700;color:#fff;">${esc(item.pair)}</td>
+                <td style="padding:7px;color:#9ca3af;font-size:9px;">${esc(item.protocol || '—')}</td>
+                <td style="padding:7px;color:#e5e7eb;">${item.min || item.max ? `${fmtPrice(item.min)} – ${fmtPrice(item.max)}` : '—'}</td>
+                <td style="padding:7px;color:#e5e7eb;">${fmtUsd(capital)}</td>
+                <td style="padding:7px;color:#10b981;font-weight:700;">${fmtUsd(fees)}</td>
+                <td style="padding:7px;color:${itemRoi == null ? '#9ca3af' : (itemRoi >= 0 ? '#10b981' : '#ef4444')};font-weight:700;">${fmtPct(itemRoi)}</td>
+                <td style="padding:7px;white-space:nowrap;">
+                    <button type="button" class="p8-mini-btn" data-p8-edit-fees="${esc(item.id)}">✏️ Fees</button>
+                    <button type="button" class="p8-mini-btn p8-danger" data-p8-del-pos="${esc(item.id)}">✕</button>
+                </td>
+            </tr>`;
+        }).join('');
+    }
+
+    function addPosition() {
+        const pair = document.getElementById('p8-pos-pair')?.value.trim();
+        const protocol = document.getElementById('p8-pos-protocol')?.value.trim();
+        const min = num(document.getElementById('p8-pos-min')?.value);
+        const max = num(document.getElementById('p8-pos-max')?.value);
+        const capital = num(document.getElementById('p8-pos-capital')?.value);
+        const fees = num(document.getElementById('p8-pos-fees')?.value) || 0;
+        const status = document.getElementById('p8-pos-status');
+        if (!pair || !capital || capital <= 0) {
+            if (status) {
+                status.textContent = 'Indica al menos el par y un capital mayor que 0.';
+                status.style.color = '#ef4444';
+            }
+            return;
+        }
+        state.positions.unshift({
+            id: uid('defi'),
+            pair: pair.toUpperCase(),
+            protocol,
+            min,
+            max,
+            capital,
+            fees
+        });
+        savePositions();
+        renderPositions();
+        ['p8-pos-pair', 'p8-pos-protocol', 'p8-pos-min', 'p8-pos-max', 'p8-pos-capital', 'p8-pos-fees'].forEach((id) => {
+            const input = document.getElementById(id);
+            if (input) input.value = '';
+        });
+        if (status) {
+            status.textContent = 'Posición añadida.';
+            status.style.color = '#10b981';
+        }
+    }
+
+    function bindPositionsTab() {
+        const add = document.getElementById('p8-pos-add');
+        if (add) add.addEventListener('click', addPosition);
+        const body = document.getElementById('p8-pos-body');
+        if (body) {
+            body.addEventListener('click', (event) => {
+                const edit = event.target.closest('[data-p8-edit-fees]');
+                if (edit) {
+                    const item = state.positions.find((position) => position.id === edit.getAttribute('data-p8-edit-fees'));
+                    if (!item) return;
+                    const raw = window.prompt(`Fees cobrados para ${item.pair} (USD):`, String(item.fees || 0));
+                    if (raw == null) return;
+                    const value = Number(raw);
+                    if (!Number.isFinite(value) || value < 0) return;
+                    item.fees = value;
+                    savePositions();
+                    renderPositions();
+                    return;
+                }
+                const del = event.target.closest('[data-p8-del-pos]');
+                if (del) {
+                    if (!window.confirm('¿Borrar esta posición DeFi?')) return;
+                    state.positions = state.positions.filter((position) => position.id !== del.getAttribute('data-p8-del-pos'));
+                    savePositions();
+                    renderPositions();
+                }
+            });
+        }
+        renderPositions();
+    }
+
+    // ------------------------------------------------------------------------
+    // Pestañas
+    // ------------------------------------------------------------------------
+    function switchTab(tab) {
+        state.activeTab = ['pools', 'range', 'risk', 'positions'].includes(tab) ? tab : 'pools';
+        document.querySelectorAll('[data-p8-tab]').forEach((button) => {
+            const active = button.getAttribute('data-p8-tab') === state.activeTab;
+            button.classList.toggle('is-active', active);
+            button.setAttribute('aria-selected', String(active));
+        });
+        document.querySelectorAll('[data-p8-pane]').forEach((pane) => {
+            pane.style.display = pane.getAttribute('data-p8-pane') === state.activeTab ? 'block' : 'none';
+        });
+        if (state.activeTab === 'pools') loadPools(false);
+        if (state.activeTab === 'range') calculateRange();
+        if (state.activeTab === 'risk') { calculateEfficiency(); updateCheckScore(); }
+        if (state.activeTab === 'positions') renderPositions();
+    }
+
+    // ------------------------------------------------------------------------
+    // Modal
+    // ------------------------------------------------------------------------
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        #${MODAL_ID} { scrollbar-width: thin; }
+        #${MODAL_ID}::-webkit-scrollbar { width: 8px; }
+        #${MODAL_ID}::-webkit-scrollbar-thumb { background:#374151; border-radius:99px; }
+        .p8-tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
+        .p8-tab { background:#151924; color:#d1d5db; border:1px solid #374151; border-radius:6px; padding:8px 11px; font-size:11px; font-weight:700; cursor:pointer; }
+        .p8-tab:hover { filter:brightness(1.15); }
+        .p8-tab.is-active { background:#10b981; color:#000; border-color:#10b981; }
+        .p8-filterbar { display:flex; gap:7px; flex-wrap:wrap; align-items:center; background:#151924; border:1px solid #1f2937; border-radius:8px; padding:8px; margin-bottom:8px; }
+        .p8-select, .p8-input { background:#0b0e14; border:1px solid #374151; color:#fff; padding:6px 8px; border-radius:5px; font-size:10px; }
+        .p8-input { width:100%; }
+        .p8-label { font-size:9px; color:#9ca3af; display:block; }
+        .p8-status { font-size:9.5px; color:#9ca3af; margin-bottom:7px; line-height:1.4; }
+        .p8-table-wrap { overflow-x:auto; border:1px solid #1f2937; border-radius:8px; }
+        .p8-table { width:100%; min-width:920px; border-collapse:collapse; font-size:10px; text-align:left; }
+        .p8-table th { background:#151924; color:#9ca3af; padding:7px; border-bottom:1px solid #1f2937; position:sticky; top:0; z-index:1; }
+        .p8-table td { padding:7px; vertical-align:top; }
+        .p8-table tr:hover td { background:#111827; }
+        .p8-grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+        .p8-grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:8px; }
+        .p8-card { background:#111827; border:1px solid #1f2937; border-radius:8px; padding:10px; }
+        .p8-card h4 { margin:0 0 5px; font-size:10px; color:#f59e0b; }
+        .p8-card p { margin:0; font-size:9.5px; color:#cbd5e1; line-height:1.45; }
+        .p8-mini-btn { background:#1f2937; color:#d1d5db; border:1px solid #374151; border-radius:5px; padding:4px 8px; font-size:9.5px; font-weight:700; cursor:pointer; }
+        .p8-mini-btn:hover { border-color:#60a5fa; filter:brightness(1.15); }
+        .p8-mini-btn.p8-danger { color:#ef4444; }
+        .p8-result-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:7px; margin-bottom:8px; }
+        .p8-result-grid > div { background:#111827; border:1px solid #1f2937; border-radius:6px; padding:7px; }
+        .p8-result-grid span { display:block; font-size:8.5px; color:#9ca3af; text-transform:uppercase; letter-spacing:.04em; }
+        .p8-result-grid strong { display:block; font-size:13px; color:#fff; margin-top:2px; }
+        .p8-result-grid small { display:block; font-size:8px; color:#6b7280; margin-top:2px; }
+        .p8-range-info { font-size:9.5px; color:#d1d5db; background:#0b0e14; border-left:3px solid #3b82f6; border-radius:4px; padding:6px 8px; line-height:1.45; }
+        .p8-check-item { display:flex; gap:7px; align-items:flex-start; font-size:10px; color:#d1d5db; padding:6px 0; border-bottom:1px solid #1f2937; cursor:pointer; }
+        .p8-check-item input { margin-top:2px; accent-color:#10b981; }
+        .p8-score { font-size:24px; font-weight:800; color:#f59e0b; }
+        .p8-links { display:flex; gap:5px; flex-wrap:wrap; margin-top:10px; }
+        .p8-link { font-size:9px; font-weight:700; color:#d1d5db; border:1px solid #374151; background:#151924; border-radius:5px; padding:4px 7px; text-decoration:none; }
+        .p8-link:hover { border-color:#60a5fa; filter:brightness(1.2); }
+        .p8-horizon { background:#151924; color:#d1d5db; border:1px solid #374151; border-radius:5px; padding:5px 8px; font-size:9.5px; font-weight:700; cursor:pointer; }
+        .p8-horizon.is-active { background:#3b82f6; color:#fff; border-color:#3b82f6; }
+        .p8-badge { display:inline-block; font-size:8px; font-weight:700; padding:1px 5px; border-radius:4px; border:1px solid #374151; }
+        @media (max-width: 760px) {
+            .p8-grid2 { grid-template-columns:1fr; }
+            .p8-table { min-width:760px; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    overlay = document.createElement('div');
+    overlay.id = OVERLAY_ID;
+    overlay.style.cssText = 'display:none;position:fixed;inset:0;background:rgba(0,0,0,0.74);z-index:999998;backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);';
+
+    modal = document.createElement('div');
+    modal.id = MODAL_ID;
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-labelledby', 'p8-title');
+    modal.style.cssText = 'display:none;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:999999;background:#0b0e14;border:2px solid #10b981;border-radius:12px;width:96%;max-width:1240px;color:#f3f4f6;font-family:sans-serif;box-shadow:0 25px 65px rgba(0,0,0,0.95);padding:18px;max-height:93vh;overflow-y:auto;';
+
+    modal.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;border-bottom:1px solid #1f2937;padding-bottom:12px;margin-bottom:12px;flex-wrap:wrap;">
+            <div>
+                <h3 id="p8-title" style="margin:0;color:#10b981;font-size:17px;">🌊 Panel 08 · Suite DeFi, Liquidez Concentrada y Riesgo</h3>
+                <span style="font-size:11px;color:#9ca3af;">Pools reales, rangos Uniswap V3, impermanent loss, eficiencia de fees y watchlist.</span>
+            </div>
+            <button id="p8-close" type="button" style="background:#1f2937;color:#9ca3af;border:none;padding:7px 12px;border-radius:6px;cursor:pointer;font-weight:bold;">✕ Cerrar</button>
+        </div>
+
+        <div class="p8-tabs" role="tablist">
+            <button type="button" class="p8-tab is-active" data-p8-tab="pools">🔍 Pools & Yields</button>
+            <button type="button" class="p8-tab" data-p8-tab="range">📐 Rangos & IL</button>
+            <button type="button" class="p8-tab" data-p8-tab="risk">🛡️ Riesgo & Eficiencia</button>
+            <button type="button" class="p8-tab" data-p8-tab="positions">🌐 Mis Posiciones</button>
+        </div>
+
+        <div data-p8-pane="pools">
+            <div class="p8-filterbar">
+                <label class="p8-label">Red
+                    <select id="p8-chain" class="p8-select">
+                        <option value="Todas">Todas</option>
+                        <option value="Solana">Solana</option>
+                        <option value="Base">Base</option>
+                        <option value="Arbitrum">Arbitrum</option>
+                        <option value="Ethereum">Ethereum</option>
+                        <option value="Sui">Sui</option>
+                        <option value="BSC">BSC</option>
+                    </select>
+                </label>
+                <label class="p8-label">Tipo
+                    <select id="p8-type" class="p8-select">
+                        <option value="all">Todos</option>
+                        <option value="stable">Stablecoins</option>
+                        <option value="volatile">Volátiles</option>
+                    </select>
+                </label>
+                <label class="p8-label">TVL mínimo
+                    <select id="p8-tvl-filter" class="p8-select">
+                        <option value="1000000">$1M</option>
+                        <option value="5000000" selected>$5M</option>
+                        <option value="20000000">$20M</option>
+                        <option value="100000000">$100M</option>
+                    </select>
+                </label>
+                <label class="p8-label" style="flex:1;min-width:150px;">Buscar token
+                    <input id="p8-search" class="p8-select" style="width:100%;" type="text" placeholder="SOL, USDC, ETH, SUI…" />
+                </label>
+                <button type="button" id="p8-refresh-pools" class="p8-mini-btn" style="align-self:flex-end;">🔄 Actualizar pools</button>
+            </div>
+            <div id="p8-pools-status" class="p8-status">Pulsa «Actualizar pools» para cargar DefiLlama.</div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;flex-wrap:wrap;gap:6px;">
+                <span id="p8-pools-count" style="font-size:9px;color:#6b7280;">0 pools</span>
+                <span style="font-size:8.5px;color:#6b7280;">Top 40 por APY Base · tendencia APY 7d/30d</span>
+            </div>
+            <div class="p8-table-wrap">
+                <table class="p8-table">
+                    <thead><tr><th>Protocolo / Red / Par</th><th>TVL + tendencia</th><th>APY Base</th><th>APY Reward</th><th>APY Total</th><th>Calidad</th><th>Tipo</th></tr></thead>
+                    <tbody id="p8-pools-body"><tr><td colspan="7" style="padding:18px;text-align:center;color:#9ca3af;">Cargando pools…</td></tr></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div data-p8-pane="range" style="display:none;">
+            <div class="p8-grid2">
+                <div>
+                    <div class="p8-grid3" style="margin-bottom:8px;">
+                        <label class="p8-label">Precio actual ($)<input id="p8-price" class="p8-input" type="number" step="any" value="100" /></label>
+                        <label class="p8-label">Capital a invertir ($)<input id="p8-capital" class="p8-input" type="number" step="any" value="10000" /></label>
+                        <label class="p8-label">APY estimado (%)<input id="p8-apy" class="p8-input" type="number" step="any" value="25" /></label>
+                        <label class="p8-label">% del capital asignado<input id="p8-alloc" class="p8-input" type="number" min="1" max="100" step="any" value="100" /></label>
+                        <label class="p8-label">Rango mínimo ($)<input id="p8-min" class="p8-input" type="number" step="any" value="80" /></label>
+                        <label class="p8-label">Rango máximo ($)<input id="p8-max" class="p8-input" type="number" step="any" value="120" /></label>
+                    </div>
+                    <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:8px;">
+                        <button type="button" class="p8-horizon" data-p8-horizon="short">⚡ Corto ±8%</button>
+                        <button type="button" class="p8-horizon" data-p8-horizon="medium">⚖️ Mediano ±20%</button>
+                        <button type="button" class="p8-horizon" data-p8-horizon="long">🏛️ Largo ±50%</button>
+                    </div>
+                    <div id="p8-range-note" class="p8-status"></div>
+                    <div id="p8-range-summary"></div>
+                </div>
+                <div>
+                    <h4 style="font-size:11px;color:#f59e0b;margin:0 0 5px;">Simulación de Impermanent Loss vs HOLD</h4>
+                    <div class="p8-table-wrap">
+                        <table class="p8-table" style="min-width:620px;">
+                            <thead><tr><th>Escenario</th><th>Precio</th><th>Valor Pool</th><th>Valor HOLD</th><th>IL $</th><th>IL %</th><th>Días fees BE</th></tr></thead>
+                            <tbody id="p8-il-body"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div data-p8-pane="risk" style="display:none;">
+            <div class="p8-grid2" style="margin-bottom:12px;">
+                <div class="p8-card">
+                    <h4>⚙️ Calculadora de eficiencia (Volumen / TVL)</h4>
+                    <div class="p8-grid3">
+                        <label class="p8-label">Volumen 24h ($)<input id="p8-volume" class="p8-input" type="number" step="any" value="5000000" /></label>
+                        <label class="p8-label">TVL ($)<input id="p8-tvl" class="p8-input" type="number" step="any" value="20000000" /></label>
+                        <label class="p8-label">Fee tier
+                            <select id="p8-fee" class="p8-select" style="width:100%;">
+                                <option value="0.05">0.05%</option>
+                                <option value="0.30" selected>0.30%</option>
+                                <option value="1">1%</option>
+                            </select>
+                        </label>
+                    </div>
+                    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;">
+                        <div><div class="p8-label">APR real estimado</div><div id="p8-eff-apr" style="font-size:18px;font-weight:800;color:#10b981;">—</div></div>
+                        <div><div class="p8-label">Volumen / TVL</div><div id="p8-eff-ratio" style="font-size:18px;font-weight:800;color:#fff;">—</div></div>
+                        <div><div class="p8-label">Clasificación</div><div id="p8-eff-label" style="font-size:11px;font-weight:700;">—</div></div>
+                    </div>
+                    <p style="margin-top:6px;">APR = Volumen 24h × Fee tier ÷ TVL × 365. Eficiencia = Volumen 24h ÷ TVL.</p>
+                </div>
+                <div class="p8-card">
+                    <h4>🛡️ Semáforo de riesgo por tipo de par</h4>
+                    <div style="display:flex;flex-direction:column;gap:6px;">
+                        <div style="border-left:3px solid #10b981;padding-left:7px;"><strong style="color:#10b981;font-size:10px;">🟢 Stable / Stable</strong><p>Riesgo de depeg y de contrato. IL mínimo, pero verifica el emisor y el TVL.</p></div>
+                        <div style="border-left:3px solid #f59e0b;padding-left:7px;"><strong style="color:#f59e0b;font-size:10px;">🟡 Correlacionados (ETH/wstETH, SOL/JitoSOL)</strong><p>IL mínimo si la correlación se mantiene. Riesgo de descorrelación y de smart contract.</p></div>
+                        <div style="border-left:3px solid #ef4444;padding-left:7px;"><strong style="color:#ef4444;font-size:10px;">🔴 Volátil / Stable</strong><p>Alto IL: exige rango claro, rebalanceo y tolerancia a quedar 100% en un activo.</p></div>
+                    </div>
+                </div>
+            </div>
+            <div class="p8-card">
+                <h4>✅ Checklist interactivo pre-depósito</h4>
+                <div id="p8-checklist"></div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:7px;">
+                    <div style="display:flex;align-items:center;gap:8px;">
+                        <span class="p8-score" id="p8-check-score">0%</span>
+                        <span id="p8-check-label" style="font-size:10px;font-weight:700;"></span>
+                    </div>
+                    <button type="button" id="p8-check-reset" class="p8-mini-btn">Reiniciar</button>
+                </div>
+            </div>
+        </div>
+
+        <div data-p8-pane="positions" style="display:none;">
+            <div class="p8-card" style="margin-bottom:10px;">
+                <h4>➕ Registrar posición DeFi</h4>
+                <div class="p8-grid3">
+                    <label class="p8-label">Par<input id="p8-pos-pair" class="p8-input" type="text" placeholder="SOL/USDC" /></label>
+                    <label class="p8-label">Protocolo / Red<input id="p8-pos-protocol" class="p8-input" type="text" placeholder="Meteora · Solana" /></label>
+                    <label class="p8-label">Rango mínimo ($)<input id="p8-pos-min" class="p8-input" type="number" step="any" placeholder="80" /></label>
+                    <label class="p8-label">Rango máximo ($)<input id="p8-pos-max" class="p8-input" type="number" step="any" placeholder="120" /></label>
+                    <label class="p8-label">Capital ($)<input id="p8-pos-capital" class="p8-input" type="number" step="any" placeholder="5000" /></label>
+                    <label class="p8-label">Fees cobrados ($)<input id="p8-pos-fees" class="p8-input" type="number" step="any" placeholder="0" /></label>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;">
+                    <button type="button" id="p8-pos-add" class="p8-mini-btn" style="background:#10b981;color:#000;border-color:#10b981;">Añadir posición</button>
+                    <span id="p8-pos-status" class="p8-status" style="margin:0;"></span>
+                    <span id="p8-pos-summary" style="font-size:9px;color:#9ca3af;margin-left:auto;"></span>
+                </div>
+            </div>
+            <div class="p8-table-wrap">
+                <table class="p8-table" style="min-width:760px;">
+                    <thead><tr><th>Par</th><th>Protocolo / Red</th><th>Rango</th><th>Capital</th><th>Fees</th><th>ROI real</th><th>Acciones</th></tr></thead>
+                    <tbody id="p8-pos-body"><tr><td colspan="7" style="padding:16px;text-align:center;color:#9ca3af;">Sin posiciones registradas.</td></tr></tbody>
+                </table>
+            </div>
+            <div class="p8-links">
+                <a class="p8-link" href="https://defillama.com/yields" target="_blank" rel="noopener noreferrer">DefiLlama Yields ↗</a>
+                <a class="p8-link" href="https://revert.finance/" target="_blank" rel="noopener noreferrer">Revert Finance ↗</a>
+                <a class="p8-link" href="https://www.geckoterminal.com/" target="_blank" rel="noopener noreferrer">GeckoTerminal ↗</a>
+                <a class="p8-link" href="https://app.meteora.ag/" target="_blank" rel="noopener noreferrer">Meteora ↗</a>
+                <a class="p8-link" href="https://app.uniswap.org/" target="_blank" rel="noopener noreferrer">Uniswap ↗</a>
+                <a class="p8-link" href="https://aerodrome.finance/" target="_blank" rel="noopener noreferrer">Aerodrome ↗</a>
+                <a class="p8-link" href="https://de.fi/scanner" target="_blank" rel="noopener noreferrer">De.Fi Scanner ↗</a>
+            </div>
+        </div>
+    `;
+
+    document.body.appendChild(overlay);
+    document.body.appendChild(modal);
+
+    function openModal() {
+        overlay.style.display = 'block';
+        modal.style.display = 'block';
+        modal.scrollTop = 0;
+        switchTab(state.activeTab);
+        if (!state.pools.length) loadPools(false);
+    }
+
+    function closeModal() {
+        modal.style.display = 'none';
+        overlay.style.display = 'none';
+        const activePanel = document.querySelector('.view-panel.is-active');
+        const target = activePanel ? activePanel.id : 'panel-market';
+        document.querySelectorAll('.nav-link, .mobile-nav a').forEach((link) => {
+            link.classList.toggle('is-active', link.getAttribute('data-panel-target') === target);
+        });
+    }
+
+    document.getElementById('p8-close').addEventListener('click', closeModal);
+    overlay.addEventListener('click', closeModal);
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && modal.style.display === 'block') closeModal();
+    });
+
+    document.querySelectorAll('[data-p8-tab]').forEach((button) => {
+        button.addEventListener('click', () => switchTab(button.getAttribute('data-p8-tab')));
+    });
+
+    bindPoolFilters();
+    bindRangeCalculator();
+    bindRiskTab();
+    bindPositionsTab();
+
+    // ------------------------------------------------------------------------
+    // Sidebar 08 + dock
+    // ------------------------------------------------------------------------
+    function makeNavLink() {
+        const a = document.createElement('a');
+        a.className = 'nav-link';
+        a.href = '#panel8-defi';
+        a.setAttribute('data-panel-target', 'panel8-defi');
+        a.innerHTML = `
+            <span class="nav-index">08</span>
+            <span class="nav-icon"><i data-lucide="waves"></i></span>
+            <span class="nav-copy"><strong>DeFi & Yields</strong><small>Pools, IL y riesgo</small></span>
+            <i class="nav-chevron" data-lucide="chevron-right"></i>`;
+        a.addEventListener('click', (event) => {
+            event.preventDefault();
+            const sidebar = document.getElementById('app-sidebar');
+            const scrim = document.getElementById('sidebar-scrim');
+            if (sidebar) sidebar.classList.remove('is-open');
+            if (scrim) scrim.classList.remove('is-open');
+            document.querySelectorAll('.nav-link, .mobile-nav a').forEach((link) => {
+                link.classList.toggle('is-active', link === a);
+            });
+            openModal();
+        });
+        return a;
+    }
+
+    const anchor = document.querySelector('nav.primary-nav a[data-panel-target="panel-golden-rules"]') ||
+                   document.querySelector('nav.primary-nav a[data-panel-target="panel-playbook"]');
+    if (anchor) anchor.insertAdjacentElement('afterend', makeNavLink());
+
+    const mobileAnchor = document.querySelector('.mobile-nav a[data-panel-target="panel-golden-rules"]') ||
+                         document.querySelector('.mobile-nav a[data-panel-target="panel-playbook"]');
+    if (mobileAnchor) mobileAnchor.insertAdjacentElement('afterend', makeNavLink());
+
+    function installDockButton() {
+        const old = document.getElementById('dock-btn-panel8');
+        if (old) old.remove();
+        const dock = document.getElementById('master-unified-bottom-dock');
+        if (dock) {
+            const button = document.createElement('button');
+            button.id = 'dock-btn-panel8';
+            button.type = 'button';
+            button.className = 'dock-btn is-green';
+            button.title = 'Abrir la suite DeFi & Yields';
+            button.innerHTML = '<span class="dock-icon">🌊</span><span class="dock-label">DeFi & Yields (P8)</span>';
+            button.addEventListener('click', openModal);
+            dock.appendChild(button);
+            return;
+        }
+        const fallback = document.createElement('button');
+        fallback.id = 'btn-open-panel8-fallback';
+        fallback.type = 'button';
+        fallback.style.cssText = 'position:fixed;right:16px;bottom:72px;z-index:999998;background:linear-gradient(135deg,#10b981,#059669);color:#000;border:1px solid #6ee7b7;padding:9px 14px;border-radius:8px;font-size:12px;font-weight:bold;cursor:pointer;box-shadow:0 10px 24px rgba(0,0,0,0.55);';
+        fallback.textContent = '🌊 DeFi & Yields (P8)';
+        fallback.addEventListener('click', openModal);
+        document.body.appendChild(fallback);
+    }
+    installDockButton();
+    window.setTimeout(installDockButton, 1200);
+
+    if (window.lucide && typeof window.lucide.createIcons === 'function') window.lucide.createIcons();
+
+    window.Panel8Defi = Object.freeze({
+        open: openModal,
+        close: closeModal,
+        refreshPools: () => loadPools(true),
+        getState: () => ({
+            activeTab: state.activeTab,
+            pools: state.pools.length,
+            positions: state.positions.length,
+            checklist: state.checklist
+        }),
+        storageKeys: { positions: POSITIONS_KEY, checklist: CHECKLIST_KEY }
+    });
 })();
