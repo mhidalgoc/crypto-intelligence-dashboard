@@ -19620,6 +19620,8 @@
         expanded: new Set(),
         activeTab: 'wallets',
         loading: false,
+        refreshQueued: false,
+        refreshQueuedForce: false,
         lastFetch: 0
     };
     const coingeckoIds = new Map();
@@ -19986,7 +19988,11 @@
     }
 
     async function refreshMarket(force) {
-        if (state.loading) return;
+        if (state.loading) {
+            state.refreshQueued = true;
+            state.refreshQueuedForce = state.refreshQueuedForce || Boolean(force);
+            return;
+        }
         if (!state.positions.length) {
             setStatus('Agrega tu primera compra para empezar a calcular el portafolio.', '#9ca3af');
             return;
@@ -20040,6 +20046,12 @@
             `✅ ${ok}/${state.positions.length} activos actualizados · ${time}${failed ? ` · ${failed} sin datos (se conserva el último precio)` : ''}`,
             failed ? '#f59e0b' : '#10b981'
         );
+        if (state.refreshQueued) {
+            const queuedForce = state.refreshQueuedForce;
+            state.refreshQueued = false;
+            state.refreshQueuedForce = false;
+            window.setTimeout(() => refreshMarket(Boolean(queuedForce)), 60);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -20280,9 +20292,111 @@
         </tbody>`;
     }
 
+    const DONUT_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ef4444', '#06b6d4', '#ec4899', '#84cc16'];
+
+    function setDonutCenter(value, label, sub) {
+        const valueEl = document.getElementById('p1q-donut-center-value');
+        const labelEl = document.getElementById('p1q-donut-center-label');
+        const subEl = document.getElementById('p1q-donut-center-sub');
+        if (valueEl) valueEl.textContent = value;
+        if (labelEl) labelEl.textContent = label;
+        if (subEl) subEl.textContent = sub;
+    }
+
+    function bindDistributionHover(segments, total, pricedCount, missingCount) {
+        const donut = document.getElementById('p1q-donut');
+        if (!donut) return;
+        const segmentEls = [...donut.querySelectorAll('[data-p1q-slice]')];
+        const legendEls = [...document.querySelectorAll('[data-p1q-legend]')];
+        const defaultSub = `${pricedCount} activo${pricedCount === 1 ? '' : 's'}${missingCount ? ` · ${missingCount} sin precio` : ''}`;
+        const clear = () => {
+            donut.classList.remove('is-hovering');
+            segmentEls.forEach((el) => el.classList.remove('is-active'));
+            legendEls.forEach((el) => el.classList.remove('is-active'));
+            setDonutCenter(fmtUsd(total), 'Valor total', defaultSub);
+        };
+        const activate = (ticker) => {
+            const segment = segments.find((item) => item.row.ticker === ticker);
+            if (!segment) return;
+            donut.classList.add('is-hovering');
+            segmentEls.forEach((el) => el.classList.toggle('is-active', el.getAttribute('data-p1q-slice') === ticker));
+            legendEls.forEach((el) => el.classList.toggle('is-active', el.getAttribute('data-p1q-legend') === ticker));
+            setDonutCenter(fmtUsd(segment.row.value), ticker, `${segment.pct.toFixed(1)}% del portafolio`);
+        };
+        const all = [
+            ...segmentEls.map((el) => ({ el, ticker: el.getAttribute('data-p1q-slice') })),
+            ...legendEls.map((el) => ({ el, ticker: el.getAttribute('data-p1q-legend') }))
+        ];
+        all.forEach(({ el, ticker }) => {
+            el.addEventListener('mouseenter', () => activate(ticker));
+            el.addEventListener('mouseleave', clear);
+            el.addEventListener('focus', () => activate(ticker));
+            el.addEventListener('blur', clear);
+        });
+    }
+
+    function renderDistribution(rows, totalValue) {
+        const donut = document.getElementById('p1q-donut');
+        const legend = document.getElementById('p1q-donut-legend');
+        const alert = document.getElementById('p1q-dist-alert');
+        if (!donut || !legend) return;
+        const priced = rows.filter((row) => row.value != null && row.value > 0).sort((a, b) => b.value - a.value);
+        const missing = rows.length - priced.length;
+
+        if (!priced.length) {
+            donut.innerHTML = '<svg viewBox="0 0 220 220" role="img" aria-label="Distribución de cartera sin datos"><circle cx="110" cy="110" r="78" fill="none" stroke="#1f2937" stroke-width="26"></circle></svg>';
+            legend.innerHTML = '<div class="p1q-muted" style="padding:10px 4px;">Agrega compras y actualiza el mercado para ver la distribución por valor actual.</div>';
+            setDonutCenter('$0.00', 'Sin datos', rows.length === 0 ? '0 activos' : `${rows.length} activo${rows.length === 1 ? '' : 's'} sin precio`);
+            if (alert) {
+                alert.className = 'p1q-dist-alert';
+                alert.textContent = '';
+            }
+            return;
+        }
+
+        const total = priced.reduce((sum, row) => sum + row.value, 0);
+        let cumulative = 0;
+        const segments = priced.map((row, index) => {
+            const pct = total > 0 ? (row.value / total) * 100 : 0;
+            const color = DONUT_COLORS[index % DONUT_COLORS.length];
+            const length = Math.max(pct - 0.6, 0.15);
+            const segment = `<circle class="p1q-donut-seg" data-p1q-slice="${esc(row.ticker)}" cx="110" cy="110" r="78" pathLength="100" fill="none" stroke="${color}" stroke-width="26" stroke-dasharray="${length.toFixed(2)} ${(100 - length).toFixed(2)}" stroke-dashoffset="${(-cumulative).toFixed(2)}" transform="rotate(-90 110 110)"><title>${esc(row.ticker)} · ${pct.toFixed(1)}%</title></circle>`;
+            cumulative += pct;
+            return { row, pct, color, segment };
+        });
+
+        donut.innerHTML = `<svg viewBox="0 0 220 220" role="img" aria-label="Distribución de cartera">${segments.map((item) => item.segment).join('')}</svg>`;
+        legend.innerHTML = segments.map((item) => `
+            <div class="p1q-legend-row" data-p1q-legend="${esc(item.row.ticker)}" tabindex="0" role="button" aria-label="${esc(item.row.ticker)}: ${item.pct.toFixed(1)}% del portafolio">
+                <span class="p1q-legend-dot" style="background:${item.color};"></span>
+                <span class="p1q-legend-ticker">${esc(item.row.ticker)}</span>
+                <span class="p1q-legend-pct">${item.pct.toFixed(1)}%</span>
+                <span class="p1q-legend-value">${fmtUsd(item.row.value)}</span>
+                <span class="p1q-legend-bar"><span style="width:${Math.min(item.pct, 100).toFixed(1)}%;background:${item.color};"></span></span>
+            </div>`).join('');
+
+        if (alert) {
+            const largest = segments[0];
+            if (largest.pct >= 45) {
+                alert.className = `p1q-dist-alert ${largest.pct >= 65 ? 'red' : 'amber'}`;
+                alert.textContent = `⚠️ Alta concentración: ${largest.row.ticker} representa el ${largest.pct.toFixed(1)}% de tu cartera`;
+            } else if (rows.length >= 3) {
+                alert.className = 'p1q-dist-alert green';
+                alert.textContent = '✅ Distribución equilibrada';
+            } else {
+                alert.className = 'p1q-dist-alert';
+                alert.textContent = '';
+            }
+        }
+
+        setDonutCenter(fmtUsd(total), 'Valor total', `${priced.length} activo${priced.length === 1 ? '' : 's'}${missing ? ` · ${missing} sin precio` : ''}`);
+        bindDistributionHover(segments, total, priced.length, missing);
+    }
+
     function render() {
         const computed = computeRows();
         renderKpis(computed.rows, computed.totalValue, computed.totalCost);
+        renderDistribution(computed.rows, computed.totalValue);
         renderTable(computed.rows);
         const count = state.positions.length;
         const marketCount = [...state.market.values()].filter((item) => item && item.ok).length;
@@ -20443,6 +20557,30 @@
         .p1q-kpi-label { font-size:9px; color:#9ca3af; text-transform:uppercase; letter-spacing:.06em; }
         .p1q-kpi-value { font-size:20px; font-weight:800; color:#facc15; margin-top:3px; line-height:1.1; }
         .p1q-kpi-sub { font-size:9px; color:#9ca3af; margin-top:4px; line-height:1.35; }
+        .p1q-dist-card { background:#111827; border:1px solid #1f2937; border-radius:10px; padding:12px; margin-bottom:14px; }
+        .p1q-dist-body { display:grid; grid-template-columns:220px 1fr; gap:18px; align-items:center; }
+        .p1q-donut-wrap { position:relative; width:220px; height:220px; margin:0 auto; }
+        #p1q-donut svg { display:block; width:100%; height:100%; }
+        .p1q-donut-center { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; pointer-events:none; padding:0 38px; }
+        #p1q-donut-center-value { font-size:17px; font-weight:800; color:#fff; line-height:1.1; }
+        #p1q-donut-center-label { font-size:8px; color:#9ca3af; text-transform:uppercase; letter-spacing:.06em; margin-top:3px; }
+        #p1q-donut-center-sub { font-size:8px; color:#6b7280; margin-top:2px; }
+        .p1q-donut-seg { cursor:pointer; transition:opacity .15s ease, stroke-width .15s ease; }
+        .p1q-donut.is-hovering .p1q-donut-seg { opacity:.38; }
+        .p1q-donut.is-hovering .p1q-donut-seg.is-active { opacity:1; stroke-width:30; }
+        .p1q-donut-legend { display:flex; flex-direction:column; gap:4px; max-height:235px; overflow-y:auto; padding-right:2px; }
+        .p1q-legend-row { display:grid; grid-template-columns:10px 54px 46px 82px 1fr; gap:6px; align-items:center; padding:5px 6px; border-radius:5px; border:1px solid transparent; cursor:pointer; outline:none; }
+        .p1q-legend-row:hover, .p1q-legend-row:focus, .p1q-legend-row.is-active { background:#151924; border-color:#374151; }
+        .p1q-legend-dot { width:8px; height:8px; border-radius:50%; }
+        .p1q-legend-ticker { font-size:10px; font-weight:700; color:#fff; }
+        .p1q-legend-pct { font-size:10px; color:#facc15; text-align:right; }
+        .p1q-legend-value { font-size:9px; color:#9ca3af; text-align:right; }
+        .p1q-legend-bar { height:5px; background:#1f2937; border-radius:4px; overflow:hidden; min-width:36px; }
+        .p1q-legend-bar span { display:block; height:100%; border-radius:4px; }
+        .p1q-dist-alert { display:none; margin-top:9px; border-radius:7px; padding:7px 9px; font-size:10px; font-weight:700; }
+        .p1q-dist-alert.amber { display:block; background:rgba(245,158,11,.10); border:1px solid #f59e0b; color:#f59e0b; }
+        .p1q-dist-alert.red { display:block; background:rgba(239,68,68,.10); border:1px solid #ef4444; color:#ef4444; }
+        .p1q-dist-alert.green { display:block; background:rgba(16,185,129,.08); border:1px solid #10b981; color:#10b981; }
         .p1q-table-wrap { overflow-x:auto; border:1px solid #1f2937; border-radius:10px; }
         .p1q-table { width:100%; min-width:1180px; border-collapse:collapse; font-size:10.5px; }
         .p1q-table th { position:sticky; top:0; background:#151924; color:#9ca3af; text-align:left; padding:8px; border-bottom:1px solid #1f2937; white-space:nowrap; z-index:1; }
@@ -20488,6 +20626,9 @@
             .p1q-dca-box { border-left:none; border-top:1px solid #1f2937; padding-left:0; padding-top:10px; }
             .p1q-indicators-box { border-left:none; border-top:1px solid #1f2937; padding-left:0; padding-top:10px; }
             .p1q-kpi-value { font-size:17px; }
+            .p1q-dist-body { grid-template-columns:1fr; gap:10px; }
+            .p1q-donut-wrap { width:190px; height:190px; }
+            .p1q-legend-row { grid-template-columns:10px 48px 42px 72px 1fr; }
         }
     `;
     document.head.appendChild(style);
@@ -20509,24 +20650,7 @@
                 </div>
             </header>
 
-            <div class="card" style="padding:14px; margin-bottom:14px;">
-                <div class="eyebrow" style="margin-bottom:8px;">Registro rápido de compra</div>
-                <form id="p1q-add-form" autocomplete="off" style="display:grid; grid-template-columns:1fr 1fr 1fr auto; gap:8px; align-items:end;">
-                    <label style="font-size:9px; color:#9ca3af;">Ticker
-                        <input id="p1q-ticker" class="p1q-input" type="text" placeholder="BTC, SOL, SUI…" maxlength="15" />
-                    </label>
-                    <label style="font-size:9px; color:#9ca3af;">Cantidad de monedas
-                        <input id="p1q-qty" class="p1q-input" type="number" min="0" step="any" placeholder="0.5" />
-                    </label>
-                    <label style="font-size:9px; color:#9ca3af;">Precio de compra (USD)
-                        <input id="p1q-price" class="p1q-input" type="number" min="0" step="any" placeholder="50000" />
-                    </label>
-                    <button class="btn btn-primary" type="submit" id="p1q-add">+ Agregar Compra</button>
-                </form>
-                <div id="p1q-form-status" style="font-size:10px; color:#9ca3af; min-height:14px; margin-top:6px;"></div>
-            </div>
-
-            <div class="p1q-kpis">
+            <div class="p1q-kpis" id="p1q-kpi-grid">
                 <div class="p1q-kpi">
                     <div class="p1q-kpi-label">Valor actual</div>
                     <div class="p1q-kpi-value" id="p1q-kpi-total">$0.00</div>
@@ -20565,12 +20689,46 @@
                 </div>
             </div>
 
+            <div id="p1q-distribution" class="p1q-dist-card">
+                <div class="p1q-kpi-label">Distribución de cartera</div>
+                <div class="p1q-kpi-sub" style="margin-top:2px; margin-bottom:10px;">Peso por valor actual en USD</div>
+                <div class="p1q-dist-body">
+                    <div class="p1q-donut-wrap">
+                        <div id="p1q-donut" class="p1q-donut"></div>
+                        <div class="p1q-donut-center">
+                            <div id="p1q-donut-center-value">$0.00</div>
+                            <div id="p1q-donut-center-label">Valor total</div>
+                            <div id="p1q-donut-center-sub">0 activos</div>
+                        </div>
+                    </div>
+                    <div id="p1q-donut-legend" class="p1q-donut-legend"></div>
+                </div>
+                <div id="p1q-dist-alert" class="p1q-dist-alert"></div>
+            </div>
+
+            <div class="card" style="padding:14px; margin-bottom:14px;">
+                <div class="eyebrow" style="margin-bottom:8px;">Registro rápido de compra</div>
+                <form id="p1q-add-form" autocomplete="off" style="display:grid; grid-template-columns:1fr 1fr 1fr auto; gap:8px; align-items:end;">
+                    <label style="font-size:9px; color:#9ca3af;">Ticker
+                        <input id="p1q-ticker" class="p1q-input" type="text" placeholder="BTC, SOL, SUI…" maxlength="15" />
+                    </label>
+                    <label style="font-size:9px; color:#9ca3af;">Cantidad de monedas
+                        <input id="p1q-qty" class="p1q-input" type="number" min="0" step="any" placeholder="0.5" />
+                    </label>
+                    <label style="font-size:9px; color:#9ca3af;">Precio de compra (USD)
+                        <input id="p1q-price" class="p1q-input" type="number" min="0" step="any" placeholder="50000" />
+                    </label>
+                    <button class="btn btn-primary" type="submit" id="p1q-add">+ Agregar Compra</button>
+                </form>
+                <div id="p1q-form-status" style="font-size:10px; color:#9ca3af; min-height:14px; margin-top:6px;"></div>
+            </div>
+
             <div id="p1q-status" style="font-size:10px; color:#9ca3af; margin-bottom:8px;">Agrega tu primera compra para empezar.</div>
 
             <div id="p1q-empty" class="p1q-empty">
                 <div style="font-size:26px; margin-bottom:6px;">💼</div>
                 <strong style="color:#fff;">Tu portafolio está vacío</strong>
-                <p style="margin-top:6px;">Registra una compra arriba. Puedes añadir varios lotes de la misma moneda: el precio promedio se calcula automáticamente.</p>
+                <p style="margin-top:6px;">Registra una compra en el formulario inferior. Puedes añadir varios lotes de la misma moneda: el precio promedio se calcula automáticamente.</p>
             </div>
 
             <div id="p1q-table-wrap" class="p1q-table-wrap" style="display:none;">
