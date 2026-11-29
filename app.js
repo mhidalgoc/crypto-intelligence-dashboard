@@ -24040,3 +24040,1612 @@
         storageKey: LAST_KEY
     });
 })();
+
+// ============================================================================
+// RADAR DE DERIVADOS · LIQUIDACIONES EN VIVO, FUNDING MULTI-EXCHANGE
+// Módulo auto-inyectable. No modifica módulos previos: solo añade botón al
+// dock, overlay, modal de 3 pestañas y estilos propios.
+// ============================================================================
+(function initDerivativesRadarModule() {
+    'use strict';
+
+    const MODAL_ID = 'derivatives-radar-modal';
+    const OVERLAY_ID = 'derivatives-radar-overlay';
+    const STYLE_ID = 'derivatives-radar-style';
+    const DOCK_BTN_ID = 'dock-btn-derivatives-radar';
+    const WS_URL = 'wss://fstream.binance.com/ws/!forceOrder@arr';
+
+    if (document.getElementById(MODAL_ID)) return;
+
+    const COINS = ['BTC', 'ETH', 'SOL', 'SUI', 'XRP', 'BNB'];
+    const FUND_COINS = ['BTC', 'ETH', 'SOL', 'SUI', 'XRP', 'BNB', 'AVAX', 'DOGE', 'LINK', 'UNI', 'AAVE', 'ADA'];
+    const EXCHANGES = ['binance', 'bybit', 'bitget', 'gate'];
+    const EXCHANGE_LABELS = { binance: 'Binance', bybit: 'Bybit', bitget: 'Bitget', gate: 'Gate.io' };
+    const EST_COINS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'SUIUSDT', 'XRPUSDT', 'BNBUSDT'];
+
+    const state = {
+        open: false,
+        tab: '1',
+        ws: null,
+        wsPaused: false,
+        wsIntentional: false,
+        wsStatus: 'idle',
+        wsRetries: 0,
+        wsReconnectTimer: null,
+        liqs: [],
+        totals: { long: 0, short: 0, longCount: 0, shortCount: 0 },
+        filters: { coin: 'ALL', min: 1000 },
+        funding: { at: 0, rows: [], sources: {}, busy: false },
+        calc: { side: 'long' },
+        est: { symbol: 'BTCUSDT', busy: false, seq: 0, loadingSymbol: null, cache: {} },
+        sim: { direction: 'down', autoPrice: true, priceLoaded: false }
+    };
+
+    // ------------------------------------------------------------------------
+    // Utilidades
+    // ------------------------------------------------------------------------
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
+    }
+
+    function num(value) {
+        if (value === null || value === undefined || value === '') return null;
+        const n = Number(value);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function clamp(value, min, max) {
+        return Math.min(Math.max(value, min), max);
+    }
+
+    function fmtUsd(value) {
+        const n = num(value);
+        if (n == null) return 'N/D';
+        if (n === 0) return '$0';
+        const sign = n < 0 ? '-' : '';
+        const abs = Math.abs(n);
+        if (abs >= 1e12) return `${sign}$${(abs / 1e12).toFixed(2)}T`;
+        if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+        if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
+        if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
+        return `${sign}$${abs.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+    }
+
+    function fmtPrice(value) {
+        const n = num(value);
+        if (n == null) return 'N/D';
+        if (n >= 1000) return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+        if (n >= 1) return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 4 });
+        if (n >= 0.01) return '$' + n.toFixed(5);
+        if (n >= 0.0001) return '$' + n.toFixed(6);
+        return '$' + n.toFixed(8);
+    }
+
+    function fmtPct(value, digits = 2) {
+        const n = num(value);
+        if (n == null) return 'N/A';
+        return `${n >= 0 ? '+' : ''}${n.toFixed(digits)}%`;
+    }
+
+    function fmtRate(value) {
+        const n = num(value);
+        if (n == null) return 'N/D';
+        return `${n >= 0 ? '+' : ''}${n.toFixed(4)}%`;
+    }
+
+    function fmtSignedUsd(value) {
+        const n = num(value);
+        if (n == null) return '$0.00';
+        const abs = Math.abs(n);
+        const formatted = '$' + abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        if (abs < 0.005) return formatted;
+        return (n > 0 ? '+' : '-') + formatted;
+    }
+
+    function fmtTime(value) {
+        try {
+            return new Date(value).toLocaleTimeString('es-ES', { hour12: false });
+        } catch (error) {
+            return '--:--:--';
+        }
+    }
+
+    function fmtDateTime(value) {
+        try {
+            return new Date(value).toLocaleString('es-ES', {
+                day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false
+            });
+        } catch (error) {
+            return '—';
+        }
+    }
+
+    function tone(value) {
+        const n = num(value);
+        if (n == null) return 'neutral';
+        return n > 0 ? 'gain' : (n < 0 ? 'loss' : 'neutral');
+    }
+
+    async function rFetch(url, timeoutMs = 20000, bucket = '') {
+        const attempts = [];
+        const local = typeof window.QuantLocalProxy === 'function' ? window.QuantLocalProxy(url) : null;
+        if (local) attempts.push(local);
+        attempts.push(url);
+        attempts.push('https://api.allorigins.win/raw?url=' + encodeURIComponent(url));
+
+        if (window.QuantFetch && typeof window.QuantFetch.first === 'function') {
+            return window.QuantFetch.first(attempts, {
+                timeout: timeoutMs,
+                cacheKey: `dr ${bucket} ${url}`
+            });
+        }
+
+        let lastError = null;
+        for (const target of attempts) {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const response = await fetch(target, { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                return await response.json();
+            } catch (error) {
+                lastError = error;
+            } finally {
+                window.clearTimeout(timer);
+            }
+        }
+        throw lastError || new Error('Sin conexión disponible');
+    }
+
+    // ------------------------------------------------------------------------
+    // Estilos
+    // ------------------------------------------------------------------------
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        #${MODAL_ID} { scrollbar-width: thin; }
+        #${MODAL_ID}::-webkit-scrollbar { width: 8px; }
+        #${MODAL_ID}::-webkit-scrollbar-thumb { background: #374151; border-radius: 99px; }
+        .dr-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; border-bottom: 1px solid #1f2937; padding-bottom: 12px; margin-bottom: 12px; }
+        .dr-title { margin: 0; color: #f59e0b; font-size: 17px; }
+        .dr-sub { font-size: 11px; color: #9ca3af; }
+        .dr-head-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+        .dr-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+        .dr-tab { background: #151924; color: #9ca3af; border: 1px solid #1f2937; padding: 8px 12px; border-radius: 7px; font-size: 11px; font-weight: 700; cursor: pointer; }
+        .dr-tab:hover { border-color: #f59e0b; color: #fcd34d; }
+        .dr-tab.is-active { background: #f59e0b; color: #000; border-color: #f59e0b; }
+        .dr-pane { display: none; }
+        .dr-pane.is-active { display: block; }
+        .dr-toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+        .dr-filter-label { font-size: 9px; text-transform: uppercase; letter-spacing: .06em; color: #6b7280; }
+        .dr-chip { background: #0b0e14; color: #d1d5db; border: 1px solid #374151; border-radius: 99px; padding: 4px 9px; font-size: 10px; font-weight: 700; cursor: pointer; }
+        .dr-chip:hover { border-color: #f59e0b; color: #fcd34d; }
+        .dr-chip.is-active { background: #f59e0b; color: #000; border-color: #f59e0b; }
+        .dr-select, .dr-input { background: #0b0e14; border: 1px solid #374151; color: #fff; border-radius: 6px; padding: 6px 8px; font-size: 11px; }
+        .dr-input:focus, .dr-select:focus { outline: none; border-color: #f59e0b; }
+        .dr-btn { background: #1f2937; color: #d1d5db; border: 1px solid #374151; border-radius: 6px; padding: 7px 11px; font-size: 10px; font-weight: 700; cursor: pointer; }
+        .dr-btn:hover { filter: brightness(1.15); border-color: #60a5fa; }
+        .dr-btn.primary { background: #f59e0b; color: #000; border-color: #f59e0b; }
+        .dr-btn.primary:hover { filter: brightness(1.08); }
+        .dr-btn.green { background: #10b981; color: #000; border-color: #6ee7b7; }
+        .dr-btn.danger { background: #ef4444; color: #fff; border-color: #fca5a5; }
+        .dr-btn:disabled { opacity: .55; cursor: wait; }
+        .dr-status { font-size: 10px; color: #9ca3af; line-height: 1.5; }
+        .dr-src { display: inline-block; font-size: 9px; padding: 2px 6px; border-radius: 4px; border: 1px solid #1f2937; margin-right: 4px; color: #9ca3af; }
+        .dr-src.ok { color: #10b981; border-color: #065f46; }
+        .dr-src.bad { color: #9ca3af; }
+        .dr-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 10px; color: #9ca3af; border: 1px solid #1f2937; border-radius: 99px; padding: 4px 9px; }
+        .dr-dot { width: 7px; height: 7px; border-radius: 50%; background: #6b7280; display: inline-block; }
+        .dr-stats { display: grid; grid-template-columns: 1fr 1fr 1.2fr; gap: 10px; margin-bottom: 10px; }
+        .dr-stat { background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 10px 12px; }
+        .dr-stat-label { font-size: 9px; text-transform: uppercase; letter-spacing: .06em; color: #6b7280; }
+        .dr-stat-value { font-size: 20px; font-weight: 900; line-height: 1.2; margin-top: 2px; color: #e5e7eb; }
+        .dr-stat-sub { font-size: 9px; color: #9ca3af; margin-top: 2px; }
+        .dr-stat.is-long { border-color: #7f1d1d; }
+        .dr-stat.is-long .dr-stat-value { color: #ef4444; }
+        .dr-stat.is-short { border-color: #065f46; }
+        .dr-stat.is-short .dr-stat-value { color: #10b981; }
+        .dr-ratio-bar { height: 8px; background: #1f2937; border-radius: 99px; overflow: hidden; display: flex; margin-top: 6px; }
+        .dr-ratio-long { background: #ef4444; height: 100%; transition: width .25s ease; }
+        .dr-ratio-short { background: #10b981; height: 100%; transition: width .25s ease; }
+        .dr-card { background: #111827; border: 1px solid #1f2937; border-radius: 9px; padding: 12px; margin-bottom: 10px; }
+        .dr-card h4 { margin: 0 0 8px; font-size: 11px; color: #fcd34d; }
+        .dr-note { font-size: 9px; color: #6b7280; line-height: 1.5; margin-top: 8px; }
+        .dr-live-list { max-height: 340px; overflow: auto; border: 1px solid #1f2937; border-radius: 7px; }
+        .dr-live-head, .dr-live-row { display: grid; grid-template-columns: 74px 1fr 78px 1fr 92px; gap: 6px; padding: 6px 8px; font-size: 10px; align-items: center; min-width: 520px; }
+        .dr-live-head { position: sticky; top: 0; background: #151924; color: #6b7280; font-size: 9px; text-transform: uppercase; letter-spacing: .05em; z-index: 1; }
+        .dr-live-row { border-top: 1px solid #111827; }
+        .dr-live-row:hover { background: #0b0e14; }
+        .dr-live-row.is-long { border-left: 3px solid #ef4444; }
+        .dr-live-row.is-short { border-left: 3px solid #10b981; }
+        .dr-live-time { color: #9ca3af; }
+        .dr-live-pair { color: #e5e7eb; font-weight: 700; overflow: hidden; text-overflow: ellipsis; }
+        .dr-live-side { font-weight: 800; }
+        .dr-live-side.long { color: #ef4444; }
+        .dr-live-side.short { color: #10b981; }
+        .dr-live-price { color: #d1d5db; text-align: right; }
+        .dr-live-usd { text-align: right; font-weight: 800; color: #fcd34d; }
+        .dr-empty { text-align: center; color: #6b7280; font-size: 11px; padding: 20px; }
+        .dr-table-wrap { overflow-x: auto; }
+        .dr-table { width: 100%; border-collapse: collapse; font-size: 10px; text-align: left; }
+        .dr-table th { color: #6b7280; padding: 6px; border-bottom: 1px solid #1f2937; font-weight: 700; white-space: nowrap; }
+        .dr-table td { padding: 6px; border-bottom: 1px solid #111827; white-space: nowrap; }
+        .dr-table tr:hover td { background: #0b0e14; }
+        .dr-table td.is-pos { color: #f59e0b; }
+        .dr-table td.is-neg { color: #10b981; }
+        .dr-table td.is-hot { color: #ef4444; font-weight: 800; }
+        .dr-table td.is-cold { color: #22d3ee; font-weight: 800; }
+        .dr-table td.is-spread { color: #a78bfa; font-weight: 800; }
+        .dr-muted { color: #6b7280; }
+        .dr-badge { display: inline-block; font-size: 9px; padding: 2px 6px; border-radius: 4px; font-weight: 700; }
+        .dr-badge.hot { background: rgba(239,68,68,.15); color: #fca5a5; border: 1px solid #7f1d1d; }
+        .dr-badge.cold { background: rgba(34,211,238,.12); color: #67e8f9; border: 1px solid #155e75; }
+        .dr-badge.none { color: #6b7280; }
+        .dr-coin-btn { background: none; border: 1px solid #374151; color: #9ca3af; border-radius: 4px; font-size: 9px; padding: 1px 4px; cursor: pointer; margin-left: 4px; }
+        .dr-coin-btn:hover { border-color: #f59e0b; color: #fcd34d; }
+        .dr-calc-grid { display: grid; grid-template-columns: minmax(220px, .8fr) 1.2fr; gap: 12px; }
+        .dr-field { margin-bottom: 8px; }
+        .dr-field label { display: block; font-size: 9px; text-transform: uppercase; letter-spacing: .05em; color: #6b7280; margin-bottom: 3px; }
+        .dr-field .dr-input, .dr-field .dr-select { width: 100%; box-sizing: border-box; }
+        .dr-calc-results { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-content: start; }
+        .dr-result { background: #0b0e14; border: 1px solid #1f2937; border-radius: 7px; padding: 8px 10px; }
+        .dr-result-label { font-size: 9px; color: #6b7280; text-transform: uppercase; letter-spacing: .04em; }
+        .dr-result-value { font-size: 16px; font-weight: 900; margin-top: 2px; color: #e5e7eb; }
+        .dr-result-value.gain { color: #10b981; }
+        .dr-result-value.loss { color: #ef4444; }
+        .dr-result-value.neutral { color: #e5e7eb; }
+        .dr-calc-note { grid-column: 1 / -1; font-size: 9px; color: #6b7280; line-height: 1.5; }
+        .dr-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        .dr-ladder { display: flex; flex-direction: column; gap: 3px; }
+        .dr-ladder-row { display: grid; grid-template-columns: 92px 90px 64px 1fr 86px; gap: 6px; align-items: center; padding: 5px 7px; border-radius: 5px; background: #0b0e14; border-left: 3px solid #1f2937; font-size: 10px; }
+        .dr-ladder-row.is-short { border-left-color: #10b981; }
+        .dr-ladder-row.is-long { border-left-color: #ef4444; }
+        .dr-ladder-row.is-current { border-left-color: #60a5fa; background: #111827; }
+        .dr-ladder-row.is-near { box-shadow: inset 0 0 0 1px #f59e0b; }
+        .dr-ladder-tag { font-weight: 700; color: #e5e7eb; }
+        .dr-ladder-price { font-weight: 800; color: #fff; }
+        .dr-ladder-dist.up { color: #10b981; }
+        .dr-ladder-dist.down { color: #ef4444; }
+        .dr-ladder-bar { height: 5px; background: #1f2937; border-radius: 99px; overflow: hidden; }
+        .dr-ladder-bar i { display: block; height: 100%; }
+        .dr-ladder-note { font-size: 8.5px; color: #6b7280; text-align: right; }
+        .dr-canvas-wrap { position: relative; }
+        #dr-est-canvas { display: block; width: 100%; border-radius: 7px; background: #090d16; }
+        .dr-summary { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 10px; }
+        .dr-summary .dr-result-value { font-size: 15px; }
+        .dr-cascade-ladder { display: flex; flex-direction: column; gap: 3px; }
+        .dr-cascade-row { display: grid; grid-template-columns: 52px 90px 1fr 120px; gap: 6px; align-items: center; font-size: 10px; padding: 4px 7px; border-radius: 4px; background: #0b0e14; opacity: .55; }
+        .dr-cascade-row.is-active { opacity: 1; border-left: 3px solid #ef4444; }
+        .dr-cascade-row.is-active.up { border-left-color: #10b981; }
+        .dr-cascade-bar { height: 6px; background: #1f2937; border-radius: 99px; overflow: hidden; }
+        .dr-cascade-bar i { display: block; height: 100%; }
+        .dr-cascade-status { text-align: right; font-size: 9px; }
+        .dr-sim-direction { display: flex; gap: 5px; margin: 8px 0; }
+        .dr-sim-direction .dr-btn.is-active { background: #ef4444; color: #fff; border-color: #fca5a5; }
+        .dr-sim-direction .dr-btn.is-active.up { background: #10b981; color: #000; border-color: #6ee7b7; }
+        .dr-form-row { display: grid; grid-template-columns: 1.1fr 1.2fr .8fr; gap: 8px; }
+        .dr-form-row .dr-field { margin-bottom: 0; }
+        @media (max-width: 900px) {
+            .dr-stats, .dr-summary { grid-template-columns: 1fr 1fr; }
+            .dr-grid2, .dr-calc-grid { grid-template-columns: 1fr; }
+            .dr-ladder-row { grid-template-columns: 76px 80px 54px 1fr; }
+            .dr-ladder-note { display: none; }
+            .dr-form-row { grid-template-columns: 1fr; }
+        }
+        @media (max-width: 620px) {
+            .dr-stats, .dr-summary, .dr-calc-results { grid-template-columns: 1fr; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    // ------------------------------------------------------------------------
+    // Modal
+    // ------------------------------------------------------------------------
+    const overlay = document.createElement('div');
+    overlay.id = OVERLAY_ID;
+    overlay.style.cssText = 'display:none;position:fixed;inset:0;background:rgba(0,0,0,0.76);z-index:999998;backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);';
+
+    const modal = document.createElement('div');
+    modal.id = MODAL_ID;
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-labelledby', 'dr-title');
+    modal.style.cssText = 'display:none;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:999999;background:#0b0e14;border:2px solid #f59e0b;border-radius:12px;width:96%;max-width:1240px;color:#f3f4f6;font-family:sans-serif;box-shadow:0 25px 65px rgba(0,0,0,0.95);padding:18px;max-height:93vh;overflow-y:auto;';
+
+    modal.innerHTML = `
+        <div class="dr-head">
+            <div>
+                <h3 id="dr-title" class="dr-title">🔥 Radar de Derivados</h3>
+                <span class="dr-sub">Liquidaciones en vivo · funding multi-exchange · zonas magnéticas y Open Interest.</span>
+            </div>
+            <div class="dr-head-actions">
+                <span id="dr-ws-pill" class="dr-pill"><i id="dr-ws-dot" class="dr-dot"></i><span id="dr-ws-text">Desconectado</span></span>
+                <button id="dr-close" type="button" class="dr-btn">✕ Cerrar</button>
+            </div>
+        </div>
+
+        <div class="dr-tabs">
+            <button type="button" class="dr-tab is-active" data-dr-tab="1">⚡ Liquidaciones en vivo</button>
+            <button type="button" class="dr-tab" data-dr-tab="2">💸 Funding multi-exchange</button>
+            <button type="button" class="dr-tab" data-dr-tab="3">🧲 Zonas de liquidación</button>
+        </div>
+
+        <!-- PESTAÑA 1 -->
+        <div class="dr-pane is-active" data-dr-pane="1">
+            <div class="dr-toolbar">
+                <span class="dr-filter-label">Moneda</span>
+                <div id="dr-coin-filters" style="display:flex;gap:5px;flex-wrap:wrap;"></div>
+                <span class="dr-filter-label" style="margin-left:6px;">Tamaño mínimo</span>
+                <select id="dr-min-size" class="dr-select">
+                    <option value="1000">&gt;$1K</option>
+                    <option value="10000">&gt;$10K</option>
+                    <option value="50000">&gt;$50K</option>
+                    <option value="100000">&gt;$100K</option>
+                </select>
+                <button id="dr-pause" type="button" class="dr-btn">⏸ Pausar</button>
+                <button id="dr-clear" type="button" class="dr-btn">🧹 Limpiar</button>
+            </div>
+
+            <div class="dr-stats">
+                <div class="dr-stat is-long">
+                    <div class="dr-stat-label">Total Longs liquidados · sesión</div>
+                    <div id="dr-total-long" class="dr-stat-value">$0</div>
+                    <div id="dr-count-long" class="dr-stat-sub">0 operaciones</div>
+                </div>
+                <div class="dr-stat is-short">
+                    <div class="dr-stat-label">Total Shorts liquidados · sesión</div>
+                    <div id="dr-total-short" class="dr-stat-value">$0</div>
+                    <div id="dr-count-short" class="dr-stat-sub">0 operaciones</div>
+                </div>
+                <div class="dr-stat">
+                    <div class="dr-stat-label">Proporción Long / Short</div>
+                    <div id="dr-ratio-pct" class="dr-stat-value" style="font-size:15px;">50% / 50%</div>
+                    <div class="dr-ratio-bar">
+                        <div id="dr-ratio-long" class="dr-ratio-long" style="width:50%;"></div>
+                        <div id="dr-ratio-short" class="dr-ratio-short" style="width:50%;"></div>
+                    </div>
+                    <div id="dr-total-count" class="dr-stat-sub">0 eventos</div>
+                </div>
+            </div>
+
+            <div class="dr-card">
+                <h4>🧾 Últimas liquidaciones <span id="dr-live-count" style="color:#6b7280;font-weight:400;"></span></h4>
+                <div class="dr-live-list">
+                    <div class="dr-live-head"><span>Hora</span><span>Par</span><span>Lado</span><span>Precio</span><span style="text-align:right;">Monto</span></div>
+                    <div id="dr-live-body"><div class="dr-empty">Conectando al stream de Binance Futures…</div></div>
+                </div>
+                <div class="dr-note">Stream <code>!forceOrder@arr</code>. Una liquidación LONG se ejecuta con orden SELL y una SHORT con orden BUY. Los importes son notionales estimados (precio × cantidad).</div>
+            </div>
+
+            <div class="dr-card">
+                <h4>🌊 Mini simulador de cascadas de liquidación</h4>
+                <div class="dr-form-row">
+                    <div class="dr-field">
+                        <label for="dr-sim-price">Precio inicial ($)</label>
+                        <input id="dr-sim-price" class="dr-input" type="number" min="0" step="any" value="60000" />
+                    </div>
+                    <div class="dr-field">
+                        <label for="dr-sim-liq">Liquidez total en niveles ($)</label>
+                        <input id="dr-sim-liq" class="dr-input" type="number" min="0" step="100000" value="5000000" />
+                    </div>
+                    <div class="dr-field">
+                        <label for="dr-sim-lev">Apalancamiento</label>
+                        <select id="dr-sim-lev" class="dr-select">
+                            <option value="10">10x</option>
+                            <option value="25" selected>25x</option>
+                            <option value="50">50x</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="dr-sim-direction">
+                    <button type="button" class="dr-btn is-active" id="dr-sim-down">⬇ Barrido bajista (longs)</button>
+                    <button type="button" class="dr-btn" id="dr-sim-up">⬆ Barrido alcista (shorts)</button>
+                </div>
+                <button type="button" class="dr-btn primary" id="dr-sim-run">Calcular cascada</button>
+                <div id="dr-sim-result" style="margin-top:10px;"></div>
+                <div class="dr-note">Modelo educativo: 10 niveles separados 1%, liquidez repartida por nivel, absorción del 45% del espaciado y severidad según la liquidez. No es una predicción de precio.</div>
+            </div>
+        </div>
+
+        <!-- PESTAÑA 2 -->
+        <div class="dr-pane" data-dr-pane="2">
+            <div class="dr-toolbar">
+                <span id="dr-fund-status" class="dr-status">Pulsa actualizar para consultar los 4 exchanges.</span>
+                <button id="dr-fund-refresh" type="button" class="dr-btn primary">🔄 Actualizar</button>
+            </div>
+            <div class="dr-card">
+                <h4>💸 Funding actual por exchange</h4>
+                <div class="dr-table-wrap">
+                    <table class="dr-table">
+                        <thead>
+                            <tr>
+                                <th>Moneda</th>
+                                <th>Binance</th>
+                                <th>Bybit</th>
+                                <th>Bitget</th>
+                                <th>Gate.io</th>
+                                <th>Spread máx.</th>
+                                <th>Alerta</th>
+                            </tr>
+                        </thead>
+                        <tbody id="dr-fund-body"></tbody>
+                    </table>
+                </div>
+                <div class="dr-note">Tasas actuales en porcentaje. Spread = máxima tasa menos mínima entre exchanges con dato. Alerta si alguna tasa supera <strong>+0.03%</strong> (sobrecalentado) o cae por debajo de <strong>−0.02%</strong> (short squeeze potencial). Pulsa <strong>→</strong> junto a una moneda para llevar su media a la calculadora.</div>
+            </div>
+
+            <div class="dr-card">
+                <h4>🧮 Calculadora de coste de funding</h4>
+                <div class="dr-calc-grid">
+                    <div>
+                        <div class="dr-field">
+                            <label for="dr-calc-margin">Margen ($)</label>
+                            <input id="dr-calc-margin" class="dr-input" type="number" min="0" step="10" value="1000" />
+                        </div>
+                        <div class="dr-field">
+                            <label for="dr-calc-lev">Apalancamiento (x)</label>
+                            <input id="dr-calc-lev" class="dr-input" type="number" min="1" max="125" step="1" value="10" />
+                        </div>
+                        <div class="dr-field">
+                            <label for="dr-calc-rate">Tasa de funding (%)</label>
+                            <input id="dr-calc-rate" class="dr-input" type="number" step="0.0001" value="0.0100" />
+                        </div>
+                        <div class="dr-field">
+                            <label for="dr-calc-days">Días en posición</label>
+                            <input id="dr-calc-days" class="dr-input" type="number" min="0" max="365" step="1" value="7" />
+                        </div>
+                        <div class="dr-field">
+                            <label for="dr-calc-side">Posición</label>
+                            <select id="dr-calc-side" class="dr-select">
+                                <option value="long">Long</option>
+                                <option value="short">Short</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div id="dr-calc-results" class="dr-calc-results"></div>
+                </div>
+                <div class="dr-note">Funding positivo: los longs pagan a los shorts. Funding negativo: los shorts pagan a los longs. El cálculo no incluye comisiones, spread ni variación del precio del activo.</div>
+            </div>
+        </div>
+
+        <!-- PESTAÑA 3 -->
+        <div class="dr-pane" data-dr-pane="3">
+            <div class="dr-toolbar">
+                <span class="dr-filter-label">Moneda</span>
+                <select id="dr-est-symbol" class="dr-select">
+                    ${EST_COINS.map((s) => `<option value="${s}">${s}</option>`).join('')}
+                </select>
+                <button id="dr-est-refresh" type="button" class="dr-btn primary">🔄 Actualizar</button>
+                <span id="dr-est-status" class="dr-status">Selecciona una moneda para cargar sus datos.</span>
+            </div>
+            <div id="dr-est-metrics" class="dr-stats">
+                <div class="dr-stat"><div class="dr-stat-label">Precio actual</div><div class="dr-stat-value">—</div><div class="dr-stat-sub">4H · Binance Futures</div></div>
+                <div class="dr-stat"><div class="dr-stat-label">Open Interest</div><div class="dr-stat-value">—</div><div class="dr-stat-sub">30 velas 4H</div></div>
+                <div class="dr-stat"><div class="dr-stat-label">Cambio OI</div><div class="dr-stat-value">—</div><div class="dr-stat-sub">vs. inicio del periodo</div></div>
+                <div class="dr-stat"><div class="dr-stat-label">Long/Short global</div><div class="dr-stat-value">—</div><div class="dr-stat-sub">Cuentas</div></div>
+                <div class="dr-stat"><div class="dr-stat-label">Top traders</div><div class="dr-stat-value">—</div><div class="dr-stat-sub">Ballenas</div></div>
+                <div class="dr-stat"><div class="dr-stat-label">Rango relevante</div><div class="dr-stat-value" style="font-size:14px;">—</div><div class="dr-stat-sub">30 velas 4H</div></div>
+            </div>
+            <div class="dr-grid2">
+                <div class="dr-card">
+                    <h4>🧲 Escalera de niveles magnéticos</h4>
+                    <div id="dr-est-ladder" class="dr-ladder"><div class="dr-empty">Sin datos todavía.</div></div>
+                    <div class="dr-note">Niveles aproximados calculados desde el último máximo y mínimo relevantes de 30 velas 4H. Asumen entrada en el extremo y margen aislado; los exchanges aplican maintenance margin, así que úsalos como referencia, no como precio exacto.</div>
+                </div>
+                <div class="dr-card">
+                    <h4>📊 Open Interest y Long/Short</h4>
+                    <div class="dr-canvas-wrap"><canvas id="dr-est-canvas" height="280"></canvas></div>
+                    <div id="dr-est-chart-note" class="dr-note">Open Interest en USD y comparativa de cuentas vs. ballenas.</div>
+                </div>
+            </div>
+        </div>
+    `;
+
+    document.body.appendChild(overlay);
+    document.body.appendChild(modal);
+
+    // ------------------------------------------------------------------------
+    // Apertura, cierre y pestañas
+    // ------------------------------------------------------------------------
+    function setWsStatus(kind, text) {
+        state.wsStatus = kind;
+        const colors = { idle: '#6b7280', connecting: '#f59e0b', live: '#10b981', paused: '#9ca3af', error: '#ef4444' };
+        const pill = document.getElementById('dr-ws-pill');
+        const dot = document.getElementById('dr-ws-dot');
+        const label = document.getElementById('dr-ws-text');
+        if (pill) pill.style.borderColor = (colors[kind] || '#1f2937') + '66';
+        if (dot) dot.style.background = colors[kind] || '#6b7280';
+        if (label) label.textContent = text;
+        const pause = document.getElementById('dr-pause');
+        if (pause) pause.textContent = state.wsPaused ? '▶ Reanudar' : '⏸ Pausar';
+        if (!state.liqs.length) renderLiqList();
+    }
+
+    function switchTab(tab) {
+        state.tab = String(tab);
+        modal.querySelectorAll('[data-dr-tab]').forEach((button) => {
+            button.classList.toggle('is-active', button.getAttribute('data-dr-tab') === state.tab);
+        });
+        modal.querySelectorAll('[data-dr-pane]').forEach((pane) => {
+            pane.classList.toggle('is-active', pane.getAttribute('data-dr-pane') === state.tab);
+        });
+        if (state.tab === '2') {
+            loadFunding(false);
+            renderCalc();
+        }
+        if (state.tab === '3') {
+            loadEstimator(false);
+        }
+    }
+
+    function openModal() {
+        if (state.open) return;
+        state.open = true;
+        overlay.style.display = 'block';
+        modal.style.display = 'block';
+        modal.scrollTop = 0;
+        if (state.wsPaused) setWsStatus('paused', 'Pausado');
+        else {
+            state.wsRetries = 0;
+            connectWs();
+        }
+        hydrateSimPrice();
+        if (state.tab === '2') loadFunding(false);
+        if (state.tab === '3') loadEstimator(false);
+        window.setTimeout(() => {
+            const first = modal.querySelector('[data-dr-tab].is-active');
+            if (first) first.focus();
+        }, 80);
+    }
+
+    function closeModal() {
+        state.open = false;
+        overlay.style.display = 'none';
+        modal.style.display = 'none';
+        disconnectWs('closed');
+    }
+
+    document.getElementById('dr-close').addEventListener('click', closeModal);
+    overlay.addEventListener('click', closeModal);
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && modal.style.display === 'block') closeModal();
+    });
+
+    modal.querySelectorAll('[data-dr-tab]').forEach((button) => {
+        button.addEventListener('click', () => switchTab(button.getAttribute('data-dr-tab')));
+    });
+
+    // ------------------------------------------------------------------------
+    // Pestaña 1 · WebSocket de liquidaciones
+    // ------------------------------------------------------------------------
+    function connectWs() {
+        if (!state.open || state.wsPaused) return;
+        if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
+        if (typeof WebSocket !== 'function') {
+            setWsStatus('error', 'WebSocket no disponible');
+            return;
+        }
+
+        state.wsIntentional = false;
+        window.clearTimeout(state.wsReconnectTimer);
+        setWsStatus('connecting', 'Conectando…');
+
+        let socket;
+        try {
+            socket = new WebSocket(WS_URL);
+        } catch (error) {
+            setWsStatus('error', 'No se pudo conectar');
+            return;
+        }
+        state.ws = socket;
+
+        socket.onopen = () => {
+            if (state.ws !== socket) return;
+            state.wsRetries = 0;
+            setWsStatus('live', 'En vivo');
+        };
+
+        socket.onmessage = (event) => {
+            let payload;
+            try {
+                payload = JSON.parse(event.data);
+            } catch (error) {
+                return;
+            }
+            const items = Array.isArray(payload)
+                ? payload
+                : (payload && payload.data ? [].concat(payload.data) : [payload]);
+            let added = false;
+            items.forEach((item) => {
+                if (handleForceOrder(item)) added = true;
+            });
+            if (added) scheduleLiqRender();
+        };
+
+        socket.onerror = () => {
+            if (state.ws !== socket) return;
+            setWsStatus('error', 'Error de conexión');
+        };
+
+        socket.onclose = () => {
+            if (state.ws === socket) state.ws = null;
+            if (state.wsIntentional || !state.open || state.wsPaused) return;
+            scheduleWsReconnect();
+        };
+    }
+
+    function disconnectWs(reason) {
+        state.wsIntentional = true;
+        window.clearTimeout(state.wsReconnectTimer);
+        if (state.ws) {
+            try {
+                state.ws.onclose = null;
+                state.ws.onerror = null;
+                state.ws.close();
+            } catch (error) { /* ya cerrado */ }
+            state.ws = null;
+        }
+        if (reason === 'paused') setWsStatus('paused', 'Pausado');
+        else if (reason === 'closed') setWsStatus('idle', 'Desconectado');
+    }
+
+    function scheduleWsReconnect() {
+        if (!state.open || state.wsPaused) return;
+        state.wsRetries += 1;
+        if (state.wsRetries > 6) {
+            state.wsPaused = true;
+            setWsStatus('error', 'Sin conexión · pulsa Reanudar');
+            return;
+        }
+        const delay = Math.min(1200 * Math.pow(1.7, state.wsRetries - 1), 15000);
+        setWsStatus('connecting', `Reconectando en ${Math.round(delay / 1000)}s…`);
+        state.wsReconnectTimer = window.setTimeout(() => connectWs(), delay);
+    }
+
+    function handleForceOrder(item) {
+        if (!item) return false;
+        const order = item.o || item;
+        if (!order || !order.s) return false;
+        const symbol = String(order.s).toUpperCase();
+        const base = symbol.replace(/(USDT|USDC|BUSD)$/i, '');
+        const sideRaw = String(order.S || '').toUpperCase();
+        if (sideRaw !== 'BUY' && sideRaw !== 'SELL') return false;
+        const side = sideRaw === 'SELL' ? 'long' : 'short';
+        const price = num(order.ap) || num(order.p) || 0;
+        const qty = num(order.z) || num(order.q) || 0;
+        const usd = price * qty;
+        if (!(usd > 0) || !Number.isFinite(usd)) return false;
+        const row = {
+            time: Number(order.T) || Date.now(),
+            symbol,
+            base,
+            side,
+            price,
+            usd
+        };
+        state.liqs.unshift(row);
+        if (state.liqs.length > 300) state.liqs.length = 300;
+        if (side === 'long') {
+            state.totals.long += usd;
+            state.totals.longCount += 1;
+        } else {
+            state.totals.short += usd;
+            state.totals.shortCount += 1;
+        }
+        return true;
+    }
+
+    let liqRenderTimer = null;
+    function scheduleLiqRender() {
+        if (liqRenderTimer) return;
+        liqRenderTimer = window.setTimeout(() => {
+            liqRenderTimer = null;
+            renderLiqTotals();
+            renderLiqList();
+        }, 180);
+    }
+
+    function renderLiqTotals() {
+        const long = state.totals.long;
+        const short = state.totals.short;
+        const total = long + short;
+        const longPct = total > 0 ? (long / total) * 100 : 50;
+        const shortPct = 100 - longPct;
+        const setText = (id, value) => {
+            const el = document.getElementById(id);
+            if (el) el.textContent = value;
+        };
+        setText('dr-total-long', fmtUsd(long));
+        setText('dr-total-short', fmtUsd(short));
+        setText('dr-count-long', `${state.totals.longCount} operaciones`);
+        setText('dr-count-short', `${state.totals.shortCount} operaciones`);
+        setText('dr-total-count', `${state.totals.longCount + state.totals.shortCount} eventos`);
+        setText('dr-ratio-pct', `${longPct.toFixed(1)}% / ${shortPct.toFixed(1)}%`);
+        const barLong = document.getElementById('dr-ratio-long');
+        const barShort = document.getElementById('dr-ratio-short');
+        if (barLong) barLong.style.width = longPct + '%';
+        if (barShort) barShort.style.width = shortPct + '%';
+    }
+
+    function renderLiqList() {
+        const body = document.getElementById('dr-live-body');
+        const count = document.getElementById('dr-live-count');
+        if (!body) return;
+        const filtered = state.liqs.filter((row) => {
+            if (state.filters.coin !== 'ALL' && row.base !== state.filters.coin) return false;
+            return row.usd > state.filters.min;
+        });
+        const visible = filtered.slice(0, 60);
+        if (count) count.textContent = `· ${visible.length} visibles`;
+        if (!visible.length) {
+            let message;
+            if (state.wsPaused) message = 'Stream pausado. Pulsa ▶ Reanudar para volver a escuchar.';
+            else if (state.liqs.length) message = 'No hay liquidaciones que cumplan los filtros actuales.';
+            else if (state.wsStatus === 'live') message = 'Esperando la primera liquidación…';
+            else message = 'Sin datos del stream todavía.';
+            body.innerHTML = `<div class="dr-empty">${esc(message)}</div>`;
+            return;
+        }
+        body.innerHTML = visible.map((row) => `
+            <div class="dr-live-row ${row.side === 'long' ? 'is-long' : 'is-short'}">
+                <span class="dr-live-time">${esc(fmtTime(row.time))}</span>
+                <span class="dr-live-pair" title="${esc(row.symbol)}">${esc(row.symbol)}</span>
+                <span class="dr-live-side ${row.side}">${row.side === 'long' ? 'LONG' : 'SHORT'}</span>
+                <span class="dr-live-price">${esc(fmtPrice(row.price))}</span>
+                <span class="dr-live-usd" title="${esc(fmtUsd(row.usd))}">${esc(fmtUsd(row.usd))}</span>
+            </div>
+        `).join('');
+    }
+
+    function renderCoinFilters() {
+        const box = document.getElementById('dr-coin-filters');
+        if (!box) return;
+        box.innerHTML = ['ALL'].concat(COINS).map((coin) => `
+            <button type="button" class="dr-chip ${state.filters.coin === coin ? 'is-active' : ''}" data-dr-coin="${coin}">
+                ${coin === 'ALL' ? 'Todas' : coin}
+            </button>
+        `).join('');
+    }
+
+    document.getElementById('dr-coin-filters').addEventListener('click', (event) => {
+        const button = event.target.closest('[data-dr-coin]');
+        if (!button) return;
+        state.filters.coin = button.getAttribute('data-dr-coin');
+        renderCoinFilters();
+        renderLiqList();
+    });
+
+    document.getElementById('dr-min-size').addEventListener('change', (event) => {
+        state.filters.min = num(event.target.value) || 1000;
+        renderLiqList();
+    });
+
+    document.getElementById('dr-pause').addEventListener('click', () => {
+        if (state.wsPaused) {
+            state.wsPaused = false;
+            state.wsRetries = 0;
+            setWsStatus('connecting', 'Conectando…');
+            connectWs();
+        } else {
+            state.wsPaused = true;
+            disconnectWs('paused');
+        }
+    });
+
+    document.getElementById('dr-clear').addEventListener('click', () => {
+        state.liqs = [];
+        state.totals = { long: 0, short: 0, longCount: 0, shortCount: 0 };
+        renderLiqTotals();
+        renderLiqList();
+    });
+
+    // ------------------------------------------------------------------------
+    // Simulador de cascadas
+    // ------------------------------------------------------------------------
+    function runSimulation() {
+        const result = document.getElementById('dr-sim-result');
+        if (!result) return;
+        const price = num(document.getElementById('dr-sim-price').value);
+        const liquidity = num(document.getElementById('dr-sim-liq').value);
+        const leverage = num(document.getElementById('dr-sim-lev').value) || 25;
+        if (!(price > 0) || !(liquidity > 0)) {
+            result.innerHTML = '<div class="dr-empty" style="color:#fca5a5;">Introduce un precio y una liquidez mayores que cero.</div>';
+            return;
+        }
+
+        const down = state.sim.direction === 'down';
+        const levels = 10;
+        const perLevel = liquidity / levels;
+        const threshold = 100 / leverage;
+        const severity = clamp(liquidity / 5000000, 0.5, 3);
+        const impactPerLevel = 0.45 * severity;
+        const rows = [];
+        let forced = 0;
+        let extra = 0;
+        let active = 0;
+
+        for (let i = 1; i <= levels; i += 1) {
+            const triggered = i >= threshold - 1e-9;
+            const levelPrice = down ? price * (1 - i / 100) : price * (1 + i / 100);
+            if (triggered) {
+                forced += perLevel;
+                extra += impactPerLevel;
+                active += 1;
+            }
+            rows.push({ i, price: levelPrice, triggered, forced: triggered ? perLevel : 0, impact: triggered ? impactPerLevel : 0 });
+        }
+
+        const finalPrice = down ? price * (1 - (10 + extra) / 100) : price * (1 + (10 + extra) / 100);
+        const dirLabel = down ? 'bajista' : 'alcista';
+        const color = down ? '#ef4444' : '#10b981';
+
+        result.innerHTML = `
+            <div class="dr-summary">
+                <div class="dr-result"><div class="dr-result-label">Niveles activados</div><div class="dr-result-value">${active} / ${levels}</div></div>
+                <div class="dr-result"><div class="dr-result-label">Liquidez forzada</div><div class="dr-result-value">${fmtUsd(forced)}</div></div>
+                <div class="dr-result"><div class="dr-result-label">Desplazamiento extra</div><div class="dr-result-value loss">${down ? '-' : '+'}${extra.toFixed(2)}%</div></div>
+                <div class="dr-result"><div class="dr-result-label">Precio final estimado</div><div class="dr-result-value">${fmtPrice(finalPrice)}</div></div>
+            </div>
+            <div class="dr-note" style="margin:0 0 8px;color:${color};">Barrido ${dirLabel} del 10% (a ${fmtPrice(down ? price * 0.9 : price * 1.1)}) · umbral de liquidación ${threshold.toFixed(2)}% (${leverage}x) · severidad ${severity.toFixed(2)}x.</div>
+            <div class="dr-cascade-ladder">
+                ${rows.map((row) => `
+                    <div class="dr-cascade-row ${row.triggered ? 'is-active' : ''} ${down ? '' : 'up'}">
+                        <span style="color:${row.triggered ? color : '#6b7280'};font-weight:700;">${down ? '-' : '+'}${row.i}%</span>
+                        <span style="color:#e5e7eb;">${esc(fmtPrice(row.price))}</span>
+                        <span class="dr-cascade-bar"><i style="width:${row.triggered ? 100 : 0}%;background:${color};"></i></span>
+                        <span class="dr-cascade-status" style="color:${row.triggered ? color : '#6b7280'};">${row.triggered ? 'LIQ ' + fmtUsd(row.forced) : 'sin disparo'}</span>
+                    </div>
+                `).join('')}
+            </div>
+        `;
+    }
+
+    ['dr-sim-price', 'dr-sim-liq', 'dr-sim-lev'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) {
+            el.addEventListener('input', () => {
+                if (id === 'dr-sim-price') state.sim.autoPrice = false;
+                runSimulation();
+            });
+            el.addEventListener('change', () => {
+                if (id === 'dr-sim-price') state.sim.autoPrice = false;
+                runSimulation();
+            });
+        }
+    });
+
+    document.getElementById('dr-sim-run').addEventListener('click', runSimulation);
+    document.getElementById('dr-sim-down').addEventListener('click', () => {
+        state.sim.direction = 'down';
+        document.getElementById('dr-sim-down').classList.add('is-active');
+        document.getElementById('dr-sim-up').classList.remove('is-active', 'up');
+        document.getElementById('dr-sim-down').classList.remove('up');
+        runSimulation();
+    });
+    document.getElementById('dr-sim-up').addEventListener('click', () => {
+        state.sim.direction = 'up';
+        document.getElementById('dr-sim-up').classList.add('is-active', 'up');
+        document.getElementById('dr-sim-down').classList.remove('is-active');
+        runSimulation();
+    });
+
+    async function hydrateSimPrice() {
+        if (!state.sim.autoPrice || state.sim.priceLoaded) return;
+        state.sim.priceLoaded = true;
+        try {
+            const data = await rFetch('https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT', 12000, 'simp');
+            const price = num(data && data.price);
+            if (price && state.sim.autoPrice) {
+                const input = document.getElementById('dr-sim-price');
+                if (input) input.value = Math.round(price);
+                runSimulation();
+            }
+        } catch (error) { /* el usuario puede escribir el precio */ }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pestaña 2 · Funding multi-exchange
+    // ------------------------------------------------------------------------
+    function renderFundingSources() {
+        const sources = state.funding.sources || {};
+        return EXCHANGES.map((exchange) => {
+            const info = sources[exchange] || { ok: false };
+            const title = info.error ? ` title="${esc(info.error)}"` : '';
+            return `<span class="dr-src ${info.ok ? 'ok' : 'bad'}"${title}>${EXCHANGE_LABELS[exchange]} ${info.ok ? '✅' : 'N/D'}</span>`;
+        }).join('');
+    }
+
+    function setFundingStatus(html, color) {
+        const el = document.getElementById('dr-fund-status');
+        if (!el) return;
+        el.innerHTML = html;
+        el.style.color = color || '#9ca3af';
+    }
+
+    function parseBinanceFunding(data) {
+        if (!Array.isArray(data)) throw new Error('Binance: formato inesperado');
+        const map = {};
+        data.forEach((item) => {
+            const symbol = String(item.symbol || '').toUpperCase();
+            if (!symbol.endsWith('USDT')) return;
+            const base = symbol.slice(0, -4);
+            const rate = num(item.lastFundingRate);
+            if (rate != null) map[base] = rate * 100;
+        });
+        if (!Object.keys(map).length) throw new Error('Binance: sin tasas USDT');
+        return map;
+    }
+
+    function parseBybitFunding(data) {
+        const list = data && data.result && Array.isArray(data.result.list) ? data.result.list : null;
+        if (!list) throw new Error('Bybit: formato inesperado');
+        const map = {};
+        list.forEach((item) => {
+            const symbol = String(item.symbol || '').toUpperCase();
+            if (!symbol.endsWith('USDT')) return;
+            const base = symbol.slice(0, -4);
+            const rate = num(item.fundingRate);
+            if (rate != null) map[base] = rate * 100;
+        });
+        if (!Object.keys(map).length) throw new Error('Bybit: sin tasas USDT');
+        return map;
+    }
+
+    function parseBitgetFunding(data) {
+        const list = data && Array.isArray(data.data) ? data.data : null;
+        if (!list) throw new Error('Bitget: formato inesperado');
+        const map = {};
+        list.forEach((item) => {
+            const symbol = String(item.symbol || '').toUpperCase();
+            if (!symbol.endsWith('USDT')) return;
+            const base = symbol.slice(0, -4);
+            const rate = num(item.fundingRate);
+            if (rate != null) map[base] = rate * 100;
+        });
+        if (!Object.keys(map).length) throw new Error('Bitget: sin tasas USDT');
+        return map;
+    }
+
+    function parseGateFunding(data) {
+        if (!Array.isArray(data)) throw new Error('Gate.io: formato inesperado');
+        const map = {};
+        data.forEach((item) => {
+            const name = String(item.name || '').toUpperCase();
+            if (!name.endsWith('_USDT')) return;
+            const base = name.replace(/_USDT$/, '');
+            const rate = num(item.funding_rate);
+            if (rate != null) map[base] = rate * 100;
+        });
+        if (!Object.keys(map).length) throw new Error('Gate.io: sin tasas USDT');
+        return map;
+    }
+
+    async function loadFunding(force) {
+        if (state.funding.busy) return;
+        const fresh = state.funding.rows.length && state.funding.rows.some((row) => row.average != null);
+        if (!force && fresh && (Date.now() - state.funding.at) < 60000) {
+            renderFundingTable();
+            return;
+        }
+
+        state.funding.busy = true;
+        const button = document.getElementById('dr-fund-refresh');
+        if (button) button.disabled = true;
+        setFundingStatus('⏳ Consultando Binance, Bybit, Bitget y Gate.io…', '#f59e0b');
+
+        const bucket = force ? 'force-' + Date.now() : 'f' + Math.floor(Date.now() / 60000);
+        const requests = [
+            rFetch('https://fapi.binance.com/fapi/v1/premiumIndex', 22000, bucket),
+            rFetch('https://api.bybit.com/v5/market/tickers?category=linear', 22000, bucket),
+            rFetch('https://api.bitget.com/api/v2/mix/market/tickers?productType=USDT-FUTURES', 22000, bucket),
+            rFetch('https://api.gateio.ws/api/v4/futures/usdt/contracts', 22000, bucket)
+        ];
+        const results = await Promise.allSettled(requests);
+        const parsers = [parseBinanceFunding, parseBybitFunding, parseBitgetFunding, parseGateFunding];
+        const maps = {};
+        const sources = {};
+
+        results.forEach((result, index) => {
+            const exchange = EXCHANGES[index];
+            if (result.status !== 'fulfilled') {
+                sources[exchange] = { ok: false, error: String(result.reason && result.reason.message || 'Error de red') };
+                return;
+            }
+            try {
+                maps[exchange] = parsers[index](result.value);
+                sources[exchange] = { ok: true, count: Object.keys(maps[exchange]).length };
+            } catch (error) {
+                sources[exchange] = { ok: false, error: error.message || 'Formato inválido' };
+            }
+        });
+
+        state.funding.rows = FUND_COINS.map((coin) => {
+            const rates = {};
+            EXCHANGES.forEach((exchange) => {
+                rates[exchange] = maps[exchange] && maps[exchange][coin] != null ? maps[exchange][coin] : null;
+            });
+            const values = Object.values(rates).filter((value) => value != null);
+            const spread = values.length >= 2 ? Math.max(...values) - Math.min(...values) : null;
+            const max = values.length ? Math.max(...values) : null;
+            const min = values.length ? Math.min(...values) : null;
+            let alert = '—';
+            let alertType = 'none';
+            if (max != null && max > 0.03) {
+                alert = 'Sobrecalentado';
+                alertType = 'hot';
+            } else if (min != null && min < -0.02) {
+                alert = 'Short squeeze';
+                alertType = 'cold';
+            }
+            return {
+                coin,
+                rates,
+                spread,
+                alert,
+                alertType,
+                average: values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null
+            };
+        });
+
+        state.funding.sources = sources;
+        state.funding.at = Date.now();
+        state.funding.busy = false;
+        if (button) button.disabled = false;
+
+        renderFundingTable();
+        renderCalc();
+        const okCount = EXCHANGES.filter((exchange) => sources[exchange] && sources[exchange].ok).length;
+        setFundingStatus(
+            `${renderFundingSources()} <span style="margin-left:4px;">· ${okCount}/4 exchanges · ${fmtTime(state.funding.at)}</span>`,
+            okCount ? '#9ca3af' : '#fca5a5'
+        );
+    }
+
+    function renderFundingTable() {
+        const body = document.getElementById('dr-fund-body');
+        if (!body) return;
+        if (!state.funding.rows.length) {
+            body.innerHTML = FUND_COINS.map((coin) => `
+                <tr>
+                    <td>${coin}</td>
+                    <td class="dr-muted">N/D</td><td class="dr-muted">N/D</td><td class="dr-muted">N/D</td><td class="dr-muted">N/D</td>
+                    <td class="dr-muted">—</td><td><span class="dr-badge none">—</span></td>
+                </tr>
+            `).join('');
+            return;
+        }
+
+        body.innerHTML = state.funding.rows.map((row) => {
+            const rateCells = EXCHANGES.map((exchange) => {
+                const value = row.rates[exchange];
+                if (value == null) return '<td class="dr-muted">N/D</td>';
+                let cls = '';
+                if (value > 0.03) cls = 'is-hot';
+                else if (value < -0.02) cls = 'is-cold';
+                else if (value > 0) cls = 'is-pos';
+                else if (value < 0) cls = 'is-neg';
+                return `<td class="${cls}">${fmtRate(value)}</td>`;
+            }).join('');
+            const spread = row.spread == null ? '<span class="dr-muted">—</span>' : `${row.spread.toFixed(4)}%`;
+            const alert = row.alertType === 'none'
+                ? '<span class="dr-badge none">—</span>'
+                : `<span class="dr-badge ${row.alertType}">${row.alertType === 'hot' ? '🔥' : '🧲'} ${row.alert}</span>`;
+            return `<tr>
+                <td><strong style="color:#fff;">${row.coin}</strong><button type="button" class="dr-coin-btn" data-dr-use-coin="${row.coin}" title="Usar la media de funding en la calculadora">→</button></td>
+                ${rateCells}
+                <td class="${row.spread != null && row.spread >= 0.02 ? 'is-spread' : ''}">${spread}</td>
+                <td>${alert}</td>
+            </tr>`;
+        }).join('');
+    }
+
+    document.getElementById('dr-fund-body').addEventListener('click', (event) => {
+        const button = event.target.closest('[data-dr-use-coin]');
+        if (!button) return;
+        const coin = button.getAttribute('data-dr-use-coin');
+        const row = state.funding.rows.find((item) => item.coin === coin);
+        if (!row || row.average == null) return;
+        const rateInput = document.getElementById('dr-calc-rate');
+        if (rateInput) {
+            rateInput.value = row.average.toFixed(4);
+            renderCalc();
+            rateInput.focus();
+            rateInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+    });
+
+    document.getElementById('dr-fund-refresh').addEventListener('click', () => loadFunding(true));
+
+    // ------------------------------------------------------------------------
+    // Calculadora de funding
+    // ------------------------------------------------------------------------
+    function renderCalc() {
+        const box = document.getElementById('dr-calc-results');
+        if (!box) return;
+        const margin = Math.max(0, num(document.getElementById('dr-calc-margin').value) || 0);
+        const leverage = Math.max(0, num(document.getElementById('dr-calc-lev').value) || 0);
+        const ratePct = num(document.getElementById('dr-calc-rate').value) || 0;
+        const days = Math.max(0, num(document.getElementById('dr-calc-days').value) || 0);
+        const side = document.getElementById('dr-calc-side').value || 'long';
+        const notional = margin * leverage;
+        const payment = notional * (ratePct / 100);
+        const netPer8 = side === 'long' ? -payment : payment;
+        const perDay = netPer8 * 3;
+        const perWeek = netPer8 * 21;
+        const total = netPer8 * days * 3;
+        const impact = margin > 0 ? (total / margin) * 100 : 0;
+        const card = (label, value, cls) => `
+            <div class="dr-result">
+                <div class="dr-result-label">${label}</div>
+                <div class="dr-result-value ${cls}">${value}</div>
+            </div>
+        `;
+        box.innerHTML = [
+            card('Cada 8h', fmtSignedUsd(netPer8), tone(netPer8)),
+            card('Diario · 3 pagos', fmtSignedUsd(perDay), tone(perDay)),
+            card('Semanal · 21 pagos', fmtSignedUsd(perWeek), tone(perWeek)),
+            card(`Total · ${days} día${days === 1 ? '' : 's'}`, fmtSignedUsd(total), tone(total)),
+            card('Impacto sobre margen', `${impact >= 0 ? '+' : ''}${impact.toFixed(2)}%`, tone(impact)),
+            card('Notional', fmtUsd(notional), 'neutral'),
+            `<div class="dr-calc-note">Margen ${fmtUsd(margin)} × ${leverage}x = notional ${fmtUsd(notional)}. Tasa ${fmtRate(ratePct)} cada 8h. ${side === 'long' ? 'Posición LONG' : 'Posición SHORT'}.</div>`
+        ].join('');
+    }
+
+    ['dr-calc-margin', 'dr-calc-lev', 'dr-calc-rate', 'dr-calc-days', 'dr-calc-side'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) {
+            el.addEventListener('input', renderCalc);
+            el.addEventListener('change', renderCalc);
+        }
+    });
+
+    // ------------------------------------------------------------------------
+    // Pestaña 3 · Open Interest, long/short y zonas
+    // ------------------------------------------------------------------------
+    function setEstStatus(html, color) {
+        const el = document.getElementById('dr-est-status');
+        if (!el) return;
+        el.innerHTML = html;
+        el.style.color = color || '#9ca3af';
+    }
+
+    function parseKlines(data) {
+        if (!Array.isArray(data) || !data.length) throw new Error('Sin velas 4H');
+        return data.map((item) => ({
+            t: Number(item[0]),
+            open: Number(item[1]),
+            high: Number(item[2]),
+            low: Number(item[3]),
+            close: Number(item[4]),
+            volume: Number(item[5])
+        })).filter((item) => [item.high, item.low, item.close].every(Number.isFinite));
+    }
+
+    function parseOpenInterest(data) {
+        if (!Array.isArray(data) || !data.length) throw new Error('Sin historial de Open Interest');
+        return data.map((item) => ({
+            t: Number(item.timestamp),
+            oi: Number(item.sumOpenInterest),
+            usd: Number(item.sumOpenInterestValue)
+        })).filter((item) => Number.isFinite(item.oi));
+    }
+
+    function parseRatio(data) {
+        if (!Array.isArray(data) || !data.length) throw new Error('Sin ratio Long/Short');
+        return data.map((item) => ({
+            t: Number(item.timestamp),
+            ratio: num(item.longShortRatio),
+            long: num(item.longAccount),
+            short: num(item.shortAccount)
+        })).filter((item) => item.ratio != null || item.long != null);
+    }
+
+    async function loadEstimator(force) {
+        const symbol = document.getElementById('dr-est-symbol').value || 'BTCUSDT';
+        const cached = state.est.cache[symbol];
+        if (state.est.busy && state.est.loadingSymbol === symbol) return;
+
+        const requestId = ++state.est.seq;
+        state.est.symbol = symbol;
+        const ttl = cached && cached.data && cached.data.klines && cached.data.klines.length ? 300000 : 60000;
+        if (!force && cached && (Date.now() - cached.at) < ttl) {
+            state.est.busy = false;
+            const cachedButton = document.getElementById('dr-est-refresh');
+            if (cachedButton) cachedButton.disabled = false;
+            renderEstimator(cached.data);
+            return;
+        }
+
+        state.est.busy = true;
+        state.est.loadingSymbol = symbol;
+        const button = document.getElementById('dr-est-refresh');
+        if (button) button.disabled = true;
+        setEstStatus('⏳ Cargando velas 4H, Open Interest y ratios…', '#f59e0b');
+
+        const bucket = force ? 'force-' + Date.now() : 'e' + Math.floor(Date.now() / 300000);
+        const urls = [
+            `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=4h&limit=90`,
+            `https://fapi.binance.com/futures/data/openInterestHist?symbol=${encodeURIComponent(symbol)}&period=4h&limit=30`,
+            `https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${encodeURIComponent(symbol)}&period=4h&limit=30`,
+            `https://fapi.binance.com/futures/data/topLongShortAccountRatio?symbol=${encodeURIComponent(symbol)}&period=4h&limit=30`
+        ];
+        const results = await Promise.allSettled(urls.map((url) => rFetch(url, 25000, bucket)));
+        const errors = {};
+        const data = { symbol, klines: [], oi: [], global: [], top: [], errors };
+
+        try { data.klines = parseKlines(results[0].status === 'fulfilled' ? results[0].value : null); }
+        catch (error) { errors.klines = error.message; }
+        try { data.oi = parseOpenInterest(results[1].status === 'fulfilled' ? results[1].value : null); }
+        catch (error) { errors.oi = error.message; }
+        try { data.global = parseRatio(results[2].status === 'fulfilled' ? results[2].value : null); }
+        catch (error) { errors.global = error.message; }
+        try { data.top = parseRatio(results[3].status === 'fulfilled' ? results[3].value : null); }
+        catch (error) { errors.top = error.message; }
+
+        state.est.cache[symbol] = { at: Date.now(), data };
+        if (requestId !== state.est.seq) return;
+        state.est.busy = false;
+        state.est.loadingSymbol = null;
+        if (button) button.disabled = false;
+
+        if (document.getElementById('dr-est-symbol').value === symbol) renderEstimator(data);
+        const failed = Object.keys(errors);
+        if (!failed.length) setEstStatus(`✅ Actualizado · ${fmtTime(Date.now())}`, '#10b981');
+        else setEstStatus(`⚠️ Datos parciales: ${failed.join(', ')} sin cargar.`, '#f59e0b');
+    }
+
+    function longPctFromRatio(entry) {
+        if (!entry) return null;
+        let long = num(entry.long);
+        if (long == null) {
+            const ratio = num(entry.ratio);
+            if (ratio == null) return null;
+            long = ratio / (1 + ratio);
+        }
+        if (long > 1.5) long = long / 100;
+        return clamp(long * 100, 0, 100);
+    }
+
+    function ratioLabel(entry) {
+        const longPct = longPctFromRatio(entry);
+        if (longPct == null) return 'N/D';
+        const ratio = entry && num(entry.ratio);
+        return `L ${longPct.toFixed(1)}% / S ${(100 - longPct).toFixed(1)}%${ratio != null ? ` · ${ratio.toFixed(2)}` : ''}`;
+    }
+
+    function metricCard(label, value, sub, cls) {
+        return `<div class="dr-stat ${cls || ''}">
+            <div class="dr-stat-label">${esc(label)}</div>
+            <div class="dr-stat-value" style="font-size:${String(value).length > 13 ? '14px' : '20px'};">${esc(value)}</div>
+            <div class="dr-stat-sub">${esc(sub)}</div>
+        </div>`;
+    }
+
+    function renderEstimator(data) {
+        const metrics = document.getElementById('dr-est-metrics');
+        const ladder = document.getElementById('dr-est-ladder');
+        if (!metrics || !ladder) return;
+
+        const klines = data.klines || [];
+        const oi = data.oi || [];
+        const current = klines.length ? klines[klines.length - 1].close : null;
+        const recent = klines.slice(-30);
+        const high = recent.length ? Math.max(...recent.map((item) => item.high)) : null;
+        const low = recent.length ? Math.min(...recent.map((item) => item.low)) : null;
+        const oiLast = oi.length ? oi[oi.length - 1] : null;
+        const oiFirst = oi.length ? oi[0] : null;
+        const oiChange = oiLast && oiFirst && oiFirst.usd > 0 ? ((oiLast.usd / oiFirst.usd) - 1) * 100 : null;
+        const globalLast = data.global && data.global.length ? data.global[data.global.length - 1] : null;
+        const topLast = data.top && data.top.length ? data.top[data.top.length - 1] : null;
+
+        metrics.innerHTML = [
+            metricCard('Precio actual', fmtPrice(current), '4H · Binance Futures'),
+            metricCard('Open Interest', oiLast ? fmtUsd(oiLast.usd) : 'N/D', '30 velas 4H'),
+            metricCard('Cambio OI', oiChange == null ? 'N/D' : fmtPct(oiChange, 1), 'vs. inicio del periodo', oiChange != null && oiChange >= 0 ? 'is-short' : 'is-long'),
+            metricCard('Long/Short global', ratioLabel(globalLast), 'Cuentas'),
+            metricCard('Top traders', ratioLabel(topLast), 'Ballenas'),
+            metricCard('Rango relevante', high != null ? `${fmtPrice(low)} – ${fmtPrice(high)}` : 'N/D', '30 velas 4H')
+        ].join('');
+
+        if (high == null || low == null || current == null) {
+            ladder.innerHTML = '<div class="dr-empty" style="color:#fca5a5;">Sin velas 4H para calcular niveles.</div>';
+            drawEstimatorCanvas(data);
+            return;
+        }
+
+        const rows = [];
+        [10, 25, 50].forEach((leverage) => {
+            rows.push({
+                side: 'short',
+                label: `Shorts ${leverage}x`,
+                price: high * (1 + 1 / leverage),
+                leverage
+            });
+        });
+        rows.push({ side: 'current', label: 'Precio actual', price: current, leverage: null });
+        [50, 25, 10].forEach((leverage) => {
+            rows.push({
+                side: 'long',
+                label: `Longs ${leverage}x`,
+                price: low * (1 - 1 / leverage),
+                leverage
+            });
+        });
+        rows.sort((a, b) => b.price - a.price);
+
+        const maxDistance = Math.max(...rows.map((row) => Math.abs(((row.price / current) - 1) * 100)), 1);
+        ladder.innerHTML = rows.map((row) => {
+            const distance = ((row.price / current) - 1) * 100;
+            const near = row.side !== 'current' && Math.abs(distance) <= 2.5;
+            const color = row.side === 'short' ? '#10b981' : (row.side === 'long' ? '#ef4444' : '#60a5fa');
+            const width = clamp((Math.abs(distance) / maxDistance) * 100, 2, 100);
+            return `<div class="dr-ladder-row is-${row.side} ${near ? 'is-near' : ''}">
+                <span class="dr-ladder-tag">${esc(row.label)}</span>
+                <span class="dr-ladder-price">${esc(fmtPrice(row.price))}</span>
+                <span class="dr-ladder-dist ${distance >= 0 ? 'up' : 'down'}">${row.side === 'current' ? '—' : fmtPct(distance, 2)}</span>
+                <span class="dr-ladder-bar"><i style="width:${width}%;background:${color};"></i></span>
+                <span class="dr-ladder-note">${near ? '🧲 zona magnética' : (row.side === 'short' ? 'arriba' : (row.side === 'long' ? 'abajo' : 'referencia'))}</span>
+            </div>`;
+        }).join('');
+
+        const note = document.getElementById('dr-est-chart-note');
+        if (note) {
+            const parts = [];
+            if (oi.length) parts.push(`OI ${fmtUsd(oi[0].usd)} → ${fmtUsd(oiLast.usd)}`);
+            if (globalLast) parts.push(`Global ${ratioLabel(globalLast)}`);
+            if (topLast) parts.push(`Top ${ratioLabel(topLast)}`);
+            note.textContent = parts.length ? parts.join(' · ') : 'Open Interest en USD y comparativa de cuentas vs. ballenas.';
+        }
+
+        if (state.sim.autoPrice && data.symbol === 'BTCUSDT') {
+            const input = document.getElementById('dr-sim-price');
+            if (input) input.value = Math.round(current);
+            runSimulation();
+        }
+
+        drawEstimatorCanvas(data);
+    }
+
+    function drawEstimatorCanvas(data) {
+        const canvas = document.getElementById('dr-est-canvas');
+        if (!canvas) return;
+        const parent = canvas.parentElement;
+        const cssW = Math.max(320, parent ? parent.clientWidth : 600);
+        const cssH = 280;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+        canvas.style.width = '100%';
+        canvas.style.height = cssH + 'px';
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+        ctx.fillStyle = '#090d16';
+        ctx.fillRect(0, 0, cssW, cssH);
+
+        const padL = 48;
+        const padR = 14;
+        const topY = 20;
+        const chartBottom = Math.round(cssH * 0.60);
+        const barsTop = Math.round(cssH * 0.66);
+        const barsBottom = cssH - 34;
+        const plotW = cssW - padL - padR;
+        const oi = data.oi || [];
+
+        if (oi.length >= 2) {
+            const values = oi.map((item) => item.usd > 0 ? item.usd : item.oi);
+            const min = Math.min(...values);
+            const max = Math.max(...values);
+            const span = (max - min) || 1;
+
+            ctx.strokeStyle = '#1f2937';
+            ctx.lineWidth = 1;
+            for (let i = 0; i <= 3; i += 1) {
+                const y = topY + ((chartBottom - topY) * i) / 3;
+                ctx.beginPath();
+                ctx.moveTo(padL, y);
+                ctx.lineTo(cssW - padR, y);
+                ctx.stroke();
+                ctx.fillStyle = '#6b7280';
+                ctx.font = '9px sans-serif';
+                ctx.textAlign = 'right';
+                ctx.fillText(fmtUsd(max - (span * i) / 3), padL - 6, y + 3);
+            }
+
+            const x = (index) => padL + (index / (values.length - 1)) * plotW;
+            const y = (value) => chartBottom - ((value - min) / span) * (chartBottom - topY);
+
+            const gradient = ctx.createLinearGradient(0, topY, 0, chartBottom);
+            gradient.addColorStop(0, 'rgba(34,211,238,0.32)');
+            gradient.addColorStop(1, 'rgba(34,211,238,0.02)');
+            ctx.beginPath();
+            ctx.moveTo(x(0), chartBottom);
+            values.forEach((value, index) => ctx.lineTo(x(index), y(value)));
+            ctx.lineTo(x(values.length - 1), chartBottom);
+            ctx.closePath();
+            ctx.fillStyle = gradient;
+            ctx.fill();
+
+            ctx.beginPath();
+            values.forEach((value, index) => {
+                if (index === 0) ctx.moveTo(x(index), y(value));
+                else ctx.lineTo(x(index), y(value));
+            });
+            ctx.strokeStyle = '#22d3ee';
+            ctx.lineWidth = 1.8;
+            ctx.stroke();
+
+            const lastX = x(values.length - 1);
+            const lastY = y(values[values.length - 1]);
+            ctx.beginPath();
+            ctx.arc(lastX, lastY, 3, 0, Math.PI * 2);
+            ctx.fillStyle = '#22d3ee';
+            ctx.fill();
+
+            ctx.fillStyle = '#9ca3af';
+            ctx.font = '10px sans-serif';
+            ctx.textAlign = 'left';
+            ctx.fillText('Open Interest · 30 velas 4H', padL, 13);
+            ctx.fillStyle = '#e5e7eb';
+            ctx.font = 'bold 10px sans-serif';
+            ctx.textAlign = 'right';
+            ctx.fillText(fmtUsd(values[values.length - 1]), cssW - padR, 13);
+        } else {
+            ctx.fillStyle = '#6b7280';
+            ctx.font = '11px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('Sin datos de Open Interest', cssW / 2, (topY + chartBottom) / 2);
+            ctx.fillStyle = '#9ca3af';
+            ctx.font = '10px sans-serif';
+            ctx.textAlign = 'left';
+            ctx.fillText('Open Interest · 30 velas 4H', padL, 13);
+        }
+
+        const global = data.global && data.global.length ? data.global[data.global.length - 1] : null;
+        const top = data.top && data.top.length ? data.top[data.top.length - 1] : null;
+        const groups = [
+            { label: 'Cuentas', entry: global },
+            { label: 'Ballenas', entry: top }
+        ];
+
+        ctx.strokeStyle = '#1f2937';
+        ctx.beginPath();
+        ctx.moveTo(padL, barsBottom + 1);
+        ctx.lineTo(cssW - padR, barsBottom + 1);
+        ctx.stroke();
+
+        if (!global && !top) {
+            ctx.fillStyle = '#6b7280';
+            ctx.font = '10px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('Sin datos de Long/Short', cssW / 2, (barsTop + barsBottom) / 2);
+            return;
+        }
+
+        const groupW = plotW / 2;
+        groups.forEach((group, index) => {
+            const longPct = longPctFromRatio(group.entry);
+            if (longPct == null) return;
+            const shortPct = 100 - longPct;
+            const groupX = padL + groupW * index;
+            const barW = groupW * 0.16;
+            const gap = groupW * 0.05;
+            const totalW = barW * 2 + gap;
+            const startX = groupX + (groupW - totalW) / 2;
+            const maxH = barsBottom - barsTop;
+
+            const drawBar = (x0, pct, color) => {
+                const height = Math.max(2, (maxH * clamp(pct, 0, 100)) / 100);
+                ctx.fillStyle = color;
+                ctx.fillRect(x0, barsBottom - height, barW, height);
+                ctx.fillStyle = '#e5e7eb';
+                ctx.font = '9px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.fillText(`${pct.toFixed(0)}%`, x0 + barW / 2, barsBottom - height - 4);
+            };
+
+            drawBar(startX, longPct, '#10b981');
+            drawBar(startX + barW + gap, shortPct, '#ef4444');
+
+            ctx.fillStyle = '#9ca3af';
+            ctx.font = '9px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('L', startX + barW / 2, barsBottom + 12);
+            ctx.fillText('S', startX + barW + gap + barW / 2, barsBottom + 12);
+            ctx.fillStyle = '#d1d5db';
+            ctx.font = '10px sans-serif';
+            ctx.fillText(group.label, groupX + groupW / 2, barsBottom + 25);
+        });
+
+        ctx.fillStyle = '#10b981';
+        ctx.font = '9px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText('Long', padL, cssH - 5);
+        ctx.fillStyle = '#ef4444';
+        ctx.fillText('Short', padL + 30, cssH - 5);
+    }
+
+    document.getElementById('dr-est-symbol').addEventListener('change', () => {
+        const symbol = document.getElementById('dr-est-symbol').value;
+        state.est.symbol = symbol;
+        const cached = state.est.cache[symbol];
+        if (cached && (Date.now() - cached.at) < 300000) renderEstimator(cached.data);
+        else loadEstimator(false);
+    });
+
+    document.getElementById('dr-est-refresh').addEventListener('click', () => loadEstimator(true));
+
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+        if (!state.open || state.tab !== '3') return;
+        window.clearTimeout(resizeTimer);
+        resizeTimer = window.setTimeout(() => {
+            const cached = state.est.cache[state.est.symbol];
+            if (cached) drawEstimatorCanvas(cached.data);
+        }, 180);
+    });
+
+    // ------------------------------------------------------------------------
+    // Dock y arranque
+    // ------------------------------------------------------------------------
+    function installDockButton() {
+        if (document.getElementById(DOCK_BTN_ID)) return true;
+        const dock = document.getElementById('master-unified-bottom-dock');
+        if (!dock) return false;
+        const button = document.createElement('button');
+        button.id = DOCK_BTN_ID;
+        button.type = 'button';
+        button.className = 'dock-btn';
+        button.title = 'Abrir el Radar de Derivados: liquidaciones, funding y zonas';
+        button.style.borderColor = '#ef4444';
+        button.innerHTML = '<span class="dock-icon">🔥</span><span class="dock-label">Derivados & Liq</span>';
+        button.addEventListener('click', () => openModal());
+        dock.appendChild(button);
+        return true;
+    }
+
+    if (!installDockButton()) {
+        let attempts = 0;
+        const watcher = window.setInterval(() => {
+            attempts += 1;
+            if (installDockButton() || attempts >= 25) window.clearInterval(watcher);
+        }, 400);
+    }
+
+    renderCoinFilters();
+    renderLiqTotals();
+    renderLiqList();
+    renderFundingTable();
+    renderCalc();
+    runSimulation();
+
+    if (['#derivados', '#derivatives', '#derivatives-radar', '#derivativos'].includes(window.location.hash)) {
+        openModal();
+    }
+
+    window.DerivativesRadar = Object.freeze({
+        open: openModal,
+        close: closeModal,
+        injectLiquidation: (payload) => {
+            const added = handleForceOrder(payload);
+            if (added) {
+                renderLiqTotals();
+                renderLiqList();
+            }
+            return added;
+        },
+        getState: () => ({
+            open: state.open,
+            tab: state.tab,
+            wsStatus: state.wsStatus,
+            wsPaused: state.wsPaused,
+            totals: { ...state.totals },
+            liqCount: state.liqs.length,
+            fundingRows: state.funding.rows.length,
+            estSymbol: state.est.symbol
+        })
+    });
+})();
