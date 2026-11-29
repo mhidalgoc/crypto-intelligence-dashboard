@@ -25649,3 +25649,1571 @@
         })
     });
 })();
+
+// ============================================================================
+// MAPA DE CALOR RSI · ALTSEASON · CICLO DE BITCOIN
+// Módulo auto-inyectable. No modifica módulos previos: añade botón al dock,
+// overlay, modal de 3 pestañas y estilos propios.
+// ============================================================================
+(function initMacroHeatmapsModule() {
+    'use strict';
+
+    const MODAL_ID = 'macro-heatmaps-modal';
+    const OVERLAY_ID = 'macro-heatmaps-overlay';
+    const STYLE_ID = 'macro-heatmaps-style';
+    const DOCK_BTN_ID = 'dock-btn-macro-heatmaps';
+
+    if (document.getElementById(MODAL_ID)) return;
+
+    const RSI_SYMBOLS = [
+        'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'SUI', 'ADA', 'DOGE', 'AVAX', 'LINK',
+        'UNI', 'AAVE', 'DOT', 'NEAR', 'APT', 'ARB', 'OP', 'ATOM', 'LTC', 'BCH',
+        'TON', 'TRX', 'INJ', 'RENDER', 'FET', 'TAO', 'SEI', 'TIA', 'WIF', 'PEPE',
+        'SHIB', 'FIL', 'ICP', 'HBAR', 'VET', 'ALGO'
+    ];
+
+    const ALT_SYMBOLS = [
+        'ETH', 'SOL', 'BNB', 'XRP', 'ADA', 'DOGE', 'AVAX', 'LINK', 'DOT', 'SUI',
+        'LTC', 'BCH', 'TRX', 'TON', 'NEAR', 'APT', 'ARB', 'OP', 'ATOM', 'INJ',
+        'RENDER', 'FET', 'TAO', 'SEI', 'TIA', 'WIF', 'PEPE', 'SHIB', 'FIL', 'ICP'
+    ];
+
+    const HALVING_LAST = Date.UTC(2024, 3, 20);
+    const HALVING_NEXT = Date.UTC(2028, 3, 20);
+
+    const state = {
+        open: false,
+        tab: '1',
+        rsi: {
+            tf: '4h',
+            busy: false,
+            at: 0,
+            rows: [],
+            rowsTf: null,
+            cache: {},
+            points: [],
+            error: null
+        },
+        alt: {
+            busy: false,
+            at: 0,
+            globalAt: 0,
+            data: null,
+            global: null,
+            error: null
+        },
+        cycle: {
+            busy: false,
+            at: 0,
+            data: null,
+            error: null
+        }
+    };
+
+    // ------------------------------------------------------------------------
+    // Utilidades
+    // ------------------------------------------------------------------------
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
+    }
+
+    function num(value) {
+        if (value === null || value === undefined || value === '') return null;
+        const n = Number(value);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function clamp(value, min, max) {
+        return Math.min(Math.max(value, min), max);
+    }
+
+    function sleep(ms) {
+        return new Promise((resolve) => window.setTimeout(resolve, ms));
+    }
+
+    function fmtUsd(value) {
+        const n = num(value);
+        if (n == null) return 'N/D';
+        if (n === 0) return '$0';
+        const sign = n < 0 ? '-' : '';
+        const abs = Math.abs(n);
+        if (abs >= 1e12) return `${sign}$${(abs / 1e12).toFixed(2)}T`;
+        if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+        if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
+        if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
+        return `${sign}$${abs.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+    }
+
+    function fmtPrice(value) {
+        const n = num(value);
+        if (n == null) return 'N/D';
+        if (n >= 1000) return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+        if (n >= 1) return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 4 });
+        if (n >= 0.01) return '$' + n.toFixed(5);
+        if (n >= 0.0001) return '$' + n.toFixed(6);
+        return '$' + n.toFixed(8);
+    }
+
+    function fmtPct(value, digits = 2) {
+        const n = num(value);
+        if (n == null) return 'N/A';
+        return `${n >= 0 ? '+' : ''}${n.toFixed(digits)}%`;
+    }
+
+    function fmtPp(value) {
+        const n = num(value);
+        if (n == null) return 'N/A';
+        return `${n >= 0 ? '+' : ''}${n.toFixed(1)} pp`;
+    }
+
+    function fmtTime(value) {
+        try {
+            return new Date(value).toLocaleTimeString('es-ES', { hour12: false, hour: '2-digit', minute: '2-digit' });
+        } catch (error) {
+            return '--:--';
+        }
+    }
+
+    function fmtDate(value) {
+        try {
+            return new Date(value).toLocaleDateString('es-ES', { month: 'short', year: '2-digit' });
+        } catch (error) {
+            return '—';
+        }
+    }
+
+    function colorForPct(value) {
+        const n = num(value);
+        if (n == null) return '#9ca3af';
+        return n >= 0 ? '#10b981' : '#ef4444';
+    }
+
+    async function rFetch(url, timeoutMs = 20000, bucket = '') {
+        if (typeof window.QuantCoingeckoKey === 'function' && String(url).includes('api.coingecko.com')) {
+            const key = window.QuantCoingeckoKey();
+            if (key) {
+                const separator = String(url).includes('?') ? '&' : '?';
+                url = url + separator + 'x_cg_demo_api_key=' + encodeURIComponent(key);
+            }
+        }
+        const attempts = [];
+        const local = typeof window.QuantLocalProxy === 'function' ? window.QuantLocalProxy(url) : null;
+        if (local) attempts.push(local);
+        attempts.push(url);
+        attempts.push('https://api.allorigins.win/raw?url=' + encodeURIComponent(url));
+
+        if (window.QuantFetch && typeof window.QuantFetch.first === 'function') {
+            return window.QuantFetch.first(attempts, {
+                timeout: timeoutMs,
+                cacheKey: `mh ${bucket} ${url}`
+            });
+        }
+
+        let lastError = null;
+        for (const target of attempts) {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const response = await fetch(target, { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                return await response.json();
+            } catch (error) {
+                lastError = error;
+            } finally {
+                window.clearTimeout(timer);
+            }
+        }
+        throw lastError || new Error('Sin conexión disponible');
+    }
+
+    function klineUrl(symbol, interval, limit) {
+        return `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${limit}`;
+    }
+
+    function parseKlines(data) {
+        if (!Array.isArray(data) || !data.length) return [];
+        return data.map((item) => ({
+            t: Number(item[0]),
+            open: Number(item[1]),
+            high: Number(item[2]),
+            low: Number(item[3]),
+            close: Number(item[4]),
+            volume: Number(item[5])
+        })).filter((item) => [item.open, item.high, item.low, item.close].every(Number.isFinite));
+    }
+
+    function sma(values, period) {
+        if (!Array.isArray(values) || values.length < period) return null;
+        let sum = 0;
+        for (let i = values.length - period; i < values.length; i += 1) sum += values[i];
+        return sum / period;
+    }
+
+    function smaSeries(values, period) {
+        const out = new Array(values.length).fill(null);
+        if (!Array.isArray(values) || values.length < period) return out;
+        let sum = 0;
+        for (let i = 0; i < values.length; i += 1) {
+            sum += values[i];
+            if (i >= period) sum -= values[i - period];
+            if (i >= period - 1) out[i] = sum / period;
+        }
+        return out;
+    }
+
+    function rsiWilder(closes, period = 14) {
+        if (!Array.isArray(closes) || closes.length < period + 1) return null;
+        let gains = 0;
+        let losses = 0;
+        for (let i = 1; i <= period; i += 1) {
+            const diff = closes[i] - closes[i - 1];
+            if (diff >= 0) gains += diff;
+            else losses -= diff;
+        }
+        let avgGain = gains / period;
+        let avgLoss = losses / period;
+        for (let i = period + 1; i < closes.length; i += 1) {
+            const diff = closes[i] - closes[i - 1];
+            const gain = diff > 0 ? diff : 0;
+            const loss = diff < 0 ? -diff : 0;
+            avgGain = (avgGain * (period - 1) + gain) / period;
+            avgLoss = (avgLoss * (period - 1) + loss) / period;
+        }
+        if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
+        const rs = avgGain / avgLoss;
+        return clamp(100 - 100 / (1 + rs), 0, 100);
+    }
+
+    function change24h(klines, timeframe) {
+        if (!Array.isArray(klines) || klines.length < 2) return null;
+        const closes = klines.map((item) => item.close).filter(Number.isFinite);
+        if (closes.length < 2) return null;
+        const bars = timeframe === '1d' ? 1 : 6;
+        const index = Math.max(0, closes.length - 1 - bars);
+        const first = closes[index];
+        const last = closes[closes.length - 1];
+        if (!(first > 0)) return null;
+        return ((last / first) - 1) * 100;
+    }
+
+    function returnPct(klines) {
+        if (!Array.isArray(klines) || klines.length < 2) return null;
+        const first = klines[0].close;
+        const last = klines[klines.length - 1].close;
+        if (!(first > 0)) return null;
+        return ((last / first) - 1) * 100;
+    }
+
+    async function fetchKlinesBatch(symbols, interval, limit, onProgress, force) {
+        const results = new Array(symbols.length);
+        let cursor = 0;
+        const concurrency = Math.min(6, symbols.length);
+        const bucket = force
+            ? 'force-' + interval + '-' + Date.now()
+            : `k${interval}-${limit}-${Math.floor(Date.now() / 180000)}`;
+
+        async function worker() {
+            while (true) {
+                const index = cursor;
+                cursor += 1;
+                if (index >= symbols.length) break;
+                try {
+                    const data = await rFetch(klineUrl(symbols[index], interval, limit), 18000, bucket);
+                    results[index] = { status: 'fulfilled', value: parseKlines(data) };
+                } catch (error) {
+                    results[index] = { status: 'rejected', reason: error };
+                }
+                if (onProgress) onProgress(index + 1, symbols.length);
+                await sleep(90);
+            }
+        }
+
+        await Promise.all(Array.from({ length: concurrency }, worker));
+        return results;
+    }
+
+    // ------------------------------------------------------------------------
+    // Estilos
+    // ------------------------------------------------------------------------
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        #${MODAL_ID} { scrollbar-width: thin; }
+        #${MODAL_ID}::-webkit-scrollbar { width: 8px; }
+        #${MODAL_ID}::-webkit-scrollbar-thumb { background: #374151; border-radius: 99px; }
+        .mh-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; border-bottom: 1px solid #1f2937; padding-bottom: 12px; margin-bottom: 12px; }
+        .mh-title { margin: 0; color: #f59e0b; font-size: 17px; }
+        .mh-sub { font-size: 11px; color: #9ca3af; }
+        .mh-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+        .mh-tab { background: #151924; color: #9ca3af; border: 1px solid #1f2937; padding: 8px 12px; border-radius: 7px; font-size: 11px; font-weight: 700; cursor: pointer; }
+        .mh-tab:hover { border-color: #f59e0b; color: #fcd34d; }
+        .mh-tab.is-active { background: #f59e0b; color: #000; border-color: #f59e0b; }
+        .mh-pane { display: none; }
+        .mh-pane.is-active { display: block; }
+        .mh-toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+        .mh-label { font-size: 9px; text-transform: uppercase; letter-spacing: .06em; color: #6b7280; }
+        .mh-chip { background: #0b0e14; color: #d1d5db; border: 1px solid #374151; border-radius: 99px; padding: 5px 11px; font-size: 10px; font-weight: 700; cursor: pointer; }
+        .mh-chip:hover { border-color: #f59e0b; color: #fcd34d; }
+        .mh-chip.is-active { background: #f59e0b; color: #000; border-color: #f59e0b; }
+        .mh-chip:disabled { opacity: .5; cursor: wait; }
+        .mh-btn { background: #1f2937; color: #d1d5db; border: 1px solid #374151; border-radius: 6px; padding: 7px 11px; font-size: 10px; font-weight: 700; cursor: pointer; }
+        .mh-btn:hover { filter: brightness(1.15); border-color: #60a5fa; }
+        .mh-btn.primary { background: #f59e0b; color: #000; border-color: #f59e0b; }
+        .mh-btn.primary:hover { filter: brightness(1.08); }
+        .mh-btn:disabled { opacity: .55; cursor: wait; }
+        .mh-status { font-size: 10px; color: #9ca3af; line-height: 1.45; }
+        .mh-card { background: #111827; border: 1px solid #1f2937; border-radius: 9px; padding: 12px; margin-bottom: 10px; }
+        .mh-card h4 { margin: 0 0 8px; font-size: 11px; color: #fcd34d; }
+        .mh-rsi-layout { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(280px, .85fr); gap: 12px; }
+        .mh-canvas-wrap { position: relative; }
+        #mh-rsi-canvas { display: block; width: 100%; height: 470px; background: #090d16; border-radius: 8px; cursor: crosshair; }
+        #mh-cycle-canvas { display: block; width: 100%; height: 380px; background: #090d16; border-radius: 8px; }
+        .mh-tooltip { display: none; position: absolute; z-index: 5; pointer-events: none; background: #151924; border: 1px solid #374151; border-radius: 7px; padding: 7px 9px; color: #e5e7eb; font-size: 10px; line-height: 1.5; box-shadow: 0 8px 24px rgba(0,0,0,.5); max-width: 230px; }
+        .mh-tooltip strong { color: #fff; }
+        .mh-note { font-size: 9px; color: #6b7280; line-height: 1.55; margin-top: 8px; }
+        .mh-summary-block { margin-bottom: 12px; }
+        .mh-summary-head { display: flex; justify-content: space-between; align-items: center; font-size: 10px; font-weight: 800; padding: 6px 8px; border-radius: 6px; margin-bottom: 4px; }
+        .mh-summary-head.over { color: #fca5a5; background: rgba(239,68,68,.12); border: 1px solid #7f1d1d; }
+        .mh-summary-head.under { color: #6ee7b7; background: rgba(16,185,129,.10); border: 1px solid #065f46; }
+        .mh-list-row { display: grid; grid-template-columns: 1fr 56px 64px; gap: 6px; align-items: center; font-size: 10px; padding: 5px 7px; border-bottom: 1px solid #111827; }
+        .mh-list-row:hover { background: #0b0e14; }
+        .mh-list-ticker { color: #e5e7eb; font-weight: 800; }
+        .mh-list-rsi { font-weight: 800; text-align: right; }
+        .mh-list-change { text-align: right; font-size: 9.5px; }
+        .mh-empty { color: #6b7280; font-size: 10px; text-align: center; padding: 14px; }
+        .mh-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 10px; }
+        .mh-stat { background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 10px 12px; }
+        .mh-stat-label { font-size: 9px; text-transform: uppercase; letter-spacing: .06em; color: #6b7280; }
+        .mh-stat-value { font-size: 19px; font-weight: 900; line-height: 1.2; margin-top: 2px; color: #e5e7eb; }
+        .mh-stat-sub { font-size: 9px; color: #9ca3af; margin-top: 2px; }
+        .mh-thermo-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
+        .mh-thermo-value { font-size: 28px; font-weight: 900; line-height: 1; }
+        .mh-thermo-state { font-size: 11px; font-weight: 800; }
+        .mh-thermo-track { position: relative; display: flex; height: 26px; border-radius: 6px; overflow: hidden; border: 1px solid #1f2937; }
+        .mh-seg { display: flex; align-items: center; justify-content: center; font-size: 8.5px; font-weight: 800; white-space: nowrap; overflow: hidden; }
+        .mh-seg.btc { background: linear-gradient(90deg, #7c2d12, #b45309); color: #fed7aa; }
+        .mh-seg.trans { background: #1f2937; color: #cbd5e1; }
+        .mh-seg.alt { background: linear-gradient(90deg, #065f46, #10b981); color: #d1fae5; }
+        .mh-thermo-marker { position: absolute; top: -4px; bottom: -4px; width: 3px; background: #facc15; border-radius: 2px; box-shadow: 0 0 0 2px rgba(250,204,21,.2); transform: translateX(-50%); }
+        .mh-thermo-scale { display: flex; justify-content: space-between; font-size: 8px; color: #6b7280; margin-top: 4px; }
+        .mh-mini-table { border: 1px solid #1f2937; border-radius: 6px; overflow: hidden; }
+        .mh-mini-head, .mh-mini-row { display: grid; grid-template-columns: 28px 1fr 72px 76px; gap: 6px; padding: 6px 8px; font-size: 10px; align-items: center; }
+        .mh-mini-head { background: #151924; color: #6b7280; font-size: 8.5px; text-transform: uppercase; letter-spacing: .05em; }
+        .mh-mini-row { border-top: 1px solid #111827; }
+        .mh-mini-row:hover { background: #0b0e14; }
+        .mh-mini-rank { color: #6b7280; }
+        .mh-mini-symbol { color: #e5e7eb; font-weight: 800; }
+        .mh-mini-ret { text-align: right; }
+        .mh-mini-rel { text-align: right; font-weight: 800; }
+        .mh-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        .mh-cycle-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 10px; }
+        .mh-cycle-card { background: #111827; border: 1px solid #1f2937; border-radius: 9px; padding: 12px; position: relative; overflow: hidden; }
+        .mh-cycle-card::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--mh-accent, #374151); }
+        .mh-cycle-label { font-size: 9px; text-transform: uppercase; letter-spacing: .06em; color: #6b7280; }
+        .mh-cycle-value { font-size: 21px; font-weight: 900; line-height: 1.15; margin-top: 3px; color: #e5e7eb; }
+        .mh-cycle-sub { font-size: 9px; color: #9ca3af; margin-top: 3px; line-height: 1.45; }
+        .mh-cycle-badge { display: inline-block; margin-top: 6px; font-size: 8.5px; font-weight: 800; padding: 2px 6px; border-radius: 4px; }
+        .mh-progress { height: 7px; background: #1f2937; border-radius: 99px; overflow: hidden; margin-top: 7px; }
+        .mh-progress i { display: block; height: 100%; background: #a78bfa; }
+        .mh-legend { display: flex; gap: 10px; flex-wrap: wrap; font-size: 8.5px; color: #9ca3af; margin-top: 6px; }
+        .mh-legend span { display: inline-flex; align-items: center; gap: 4px; }
+        .mh-legend i { width: 8px; height: 2px; display: inline-block; }
+        @media (max-width: 980px) {
+            .mh-rsi-layout, .mh-grid2 { grid-template-columns: 1fr; }
+            .mh-stats, .mh-cycle-grid { grid-template-columns: 1fr 1fr; }
+        }
+        @media (max-width: 620px) {
+            .mh-stats, .mh-cycle-grid { grid-template-columns: 1fr; }
+            #mh-rsi-canvas { height: 380px; }
+            #mh-cycle-canvas { height: 320px; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    // ------------------------------------------------------------------------
+    // Modal
+    // ------------------------------------------------------------------------
+    const overlay = document.createElement('div');
+    overlay.id = OVERLAY_ID;
+    overlay.style.cssText = 'display:none;position:fixed;inset:0;background:rgba(0,0,0,0.76);z-index:999998;backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);';
+
+    const modal = document.createElement('div');
+    modal.id = MODAL_ID;
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-labelledby', 'mh-title');
+    modal.style.cssText = 'display:none;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:999999;background:#0b0e14;border:2px solid #f59e0b;border-radius:12px;width:96%;max-width:1240px;color:#f3f4f6;font-family:sans-serif;box-shadow:0 25px 65px rgba(0,0,0,0.95);padding:18px;max-height:93vh;overflow-y:auto;';
+
+    modal.innerHTML = `
+        <div class="mh-head">
+            <div>
+                <h3 id="mh-title" class="mh-title">🗺️ Heatmaps & Ciclo</h3>
+                <span class="mh-sub">RSI multi-temporal · temporada de altcoins · ciclo de Bitcoin.</span>
+            </div>
+            <button id="mh-close" type="button" class="mh-btn">✕ Cerrar</button>
+        </div>
+
+        <div class="mh-tabs">
+            <button type="button" class="mh-tab is-active" data-mh-tab="1">🌡️ Mapa de calor RSI</button>
+            <button type="button" class="mh-tab" data-mh-tab="2">🚀 Altseason & Dominancia</button>
+            <button type="button" class="mh-tab" data-mh-tab="3">⏳ Ciclo de Bitcoin</button>
+        </div>
+
+        <!-- PESTAÑA 1 -->
+        <div class="mh-pane is-active" data-mh-pane="1">
+            <div class="mh-toolbar">
+                <span class="mh-label">Temporalidad</span>
+                <button type="button" class="mh-chip is-active" data-mh-tf="4h">4H</button>
+                <button type="button" class="mh-chip" data-mh-tf="1d">1D</button>
+                <button id="mh-rsi-scan" type="button" class="mh-btn primary">🔄 Escanear Mercado</button>
+                <span id="mh-rsi-status" class="mh-status">Pulsa escanear para analizar los 36 pares.</span>
+            </div>
+            <div class="mh-rsi-layout">
+                <div class="mh-card">
+                    <h4>🌡️ Dispersión RSI · <span id="mh-rsi-title">4H</span></h4>
+                    <div class="mh-canvas-wrap">
+                        <canvas id="mh-rsi-canvas"></canvas>
+                        <div id="mh-rsi-tooltip" class="mh-tooltip"></div>
+                    </div>
+                    <div class="mh-note">Cada burbuja es un par USDT de Binance Spot. Eje Y: RSI(14) con suavizado de Wilder. Eje X: cambio % de las últimas 24h. Pasa el mouse para ver el detalle.</div>
+                </div>
+                <div class="mh-card">
+                    <h4>⚡ Resumen rápido</h4>
+                    <div id="mh-rsi-summary">
+                        <div class="mh-empty">Sin datos todavía.</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- PESTAÑA 2 -->
+        <div class="mh-pane" data-mh-pane="2">
+            <div class="mh-toolbar">
+                <button id="mh-alt-refresh" type="button" class="mh-btn primary">🔄 Actualizar altseason</button>
+                <span id="mh-alt-status" class="mh-status">Calculando dominancia y rotación de 90 días…</span>
+            </div>
+            <div id="mh-global-stats" class="mh-stats">
+                <div class="mh-stat"><div class="mh-stat-label">BTC.D</div><div class="mh-stat-value">—</div><div class="mh-stat-sub">Dominancia BTC</div></div>
+                <div class="mh-stat"><div class="mh-stat-label">ETH.D</div><div class="mh-stat-value">—</div><div class="mh-stat-sub">Dominancia ETH</div></div>
+                <div class="mh-stat"><div class="mh-stat-label">Market Cap global</div><div class="mh-stat-value">—</div><div class="mh-stat-sub">Total</div></div>
+                <div class="mh-stat"><div class="mh-stat-label">Cambio 24h</div><div class="mh-stat-value">—</div><div class="mh-stat-sub">Market Cap global</div></div>
+            </div>
+            <div id="mh-global-note" class="mh-note"></div>
+            <div class="mh-card">
+                <h4>🚀 Altcoin Season Index · 90 días</h4>
+                <div id="mh-alt-thermo"><div class="mh-empty">Sin datos todavía.</div></div>
+                <div class="mh-note">Índice = porcentaje de las 30 principales altcoins que superan el rendimiento de BTC en 90 días. 0–25 Bitcoin Season · 26–74 Transición / Rotación · 75–100 Altcoin Season.</div>
+            </div>
+            <div class="mh-grid2">
+                <div class="mh-card">
+                    <h4>💪 5 más fuertes vs BTC</h4>
+                    <div id="mh-alt-strong"><div class="mh-empty">Sin datos todavía.</div></div>
+                </div>
+                <div class="mh-card">
+                    <h4>🪫 5 más rezagadas vs BTC</h4>
+                    <div id="mh-alt-weak"><div class="mh-empty">Sin datos todavía.</div></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- PESTAÑA 3 -->
+        <div class="mh-pane" data-mh-pane="3">
+            <div class="mh-toolbar">
+                <button id="mh-cycle-refresh" type="button" class="mh-btn primary">🔄 Actualizar ciclo</button>
+                <span id="mh-cycle-status" class="mh-status">Cargando velas semanales y diarias de BTC…</span>
+            </div>
+            <div id="mh-cycle-cards" class="mh-cycle-grid">
+                <div class="mh-cycle-card"><div class="mh-cycle-label">200W SMA</div><div class="mh-cycle-value">—</div><div class="mh-cycle-sub">Piso histórico de ciclo</div></div>
+                <div class="mh-cycle-card"><div class="mh-cycle-label">Pi Cycle Top</div><div class="mh-cycle-value">—</div><div class="mh-cycle-sub">111D vs 2×350D</div></div>
+                <div class="mh-cycle-card"><div class="mh-cycle-label">Ciclo del halving</div><div class="mh-cycle-value">—</div><div class="mh-cycle-sub">20 abr 2024 → abril 2028</div></div>
+                <div class="mh-cycle-card"><div class="mh-cycle-label">Valoración vs 200W SMA</div><div class="mh-cycle-value">—</div><div class="mh-cycle-sub">Bandas de valoración</div></div>
+            </div>
+            <div class="mh-card">
+                <h4>📈 BTCUSDT · escala logarítmica</h4>
+                <canvas id="mh-cycle-canvas"></canvas>
+                <div class="mh-legend">
+                    <span><i style="background:#22d3ee;"></i> Precio semanal</span>
+                    <span><i style="background:#f59e0b;"></i> 200W SMA</span>
+                    <span><i style="background:#10b981;"></i> 1.2x</span>
+                    <span><i style="background:#facc15;"></i> 2.0x</span>
+                    <span><i style="background:#ef4444;"></i> 3.0x</span>
+                </div>
+                <div class="mh-note">El gráfico usa cierres semanales y escala logarítmica. Las bandas 1.2x / 2x / 3x se calculan sobre la 200W SMA actual como referencia de valoración.</div>
+            </div>
+        </div>
+    `;
+
+    document.body.appendChild(overlay);
+    document.body.appendChild(modal);
+
+    // ------------------------------------------------------------------------
+    // Apertura, cierre y pestañas
+    // ------------------------------------------------------------------------
+    function switchTab(tab) {
+        state.tab = String(tab);
+        modal.querySelectorAll('[data-mh-tab]').forEach((button) => {
+            button.classList.toggle('is-active', button.getAttribute('data-mh-tab') === state.tab);
+        });
+        modal.querySelectorAll('[data-mh-pane]').forEach((pane) => {
+            pane.classList.toggle('is-active', pane.getAttribute('data-mh-pane') === state.tab);
+        });
+        if (state.tab === '1') {
+            loadRsi(false);
+            window.setTimeout(drawRsiCanvas, 30);
+        }
+        if (state.tab === '2') loadAltseason(false);
+        if (state.tab === '3') loadCycle(false);
+    }
+
+    function openModal() {
+        if (state.open) return;
+        state.open = true;
+        overlay.style.display = 'block';
+        modal.style.display = 'block';
+        modal.scrollTop = 0;
+        if (state.tab === '1') loadRsi(false);
+        if (state.tab === '2') loadAltseason(false);
+        if (state.tab === '3') loadCycle(false);
+        window.setTimeout(() => {
+            const active = modal.querySelector('[data-mh-tab].is-active');
+            if (active) active.focus();
+            if (state.tab === '1') drawRsiCanvas();
+            if (state.tab === '3') drawCycleCanvas();
+        }, 80);
+    }
+
+    function closeModal() {
+        state.open = false;
+        overlay.style.display = 'none';
+        modal.style.display = 'none';
+        hideRsiTooltip();
+    }
+
+    document.getElementById('mh-close').addEventListener('click', closeModal);
+    overlay.addEventListener('click', closeModal);
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && modal.style.display === 'block') closeModal();
+    });
+
+    modal.querySelectorAll('[data-mh-tab]').forEach((button) => {
+        button.addEventListener('click', () => switchTab(button.getAttribute('data-mh-tab')));
+    });
+
+    // ------------------------------------------------------------------------
+    // Pestaña 1 · RSI
+    // ------------------------------------------------------------------------
+    function setRsiStatus(html, color) {
+        const el = document.getElementById('mh-rsi-status');
+        if (!el) return;
+        el.innerHTML = html;
+        el.style.color = color || '#9ca3af';
+    }
+
+    function setRsiTf(tf) {
+        state.rsi.tf = tf;
+        modal.querySelectorAll('[data-mh-tf]').forEach((button) => {
+            button.classList.toggle('is-active', button.getAttribute('data-mh-tf') === tf);
+        });
+        const title = document.getElementById('mh-rsi-title');
+        if (title) title.textContent = tf === '1d' ? '1D' : '4H';
+    }
+
+    async function loadRsi(force) {
+        if (state.rsi.busy) return;
+        const tf = state.rsi.tf;
+        if (state.rsi.rowsTf && state.rsi.rowsTf !== tf) {
+            state.rsi.rows = [];
+            state.rsi.points = [];
+            renderRsi();
+        }
+        const cached = state.rsi.cache[tf];
+        if (!force && cached && (Date.now() - cached.at) < 180000) {
+            state.rsi.rows = cached.rows;
+            state.rsi.rowsTf = tf;
+            renderRsi();
+            if (cached.rows.length) {
+                setRsiStatus(`✅ ${cached.rows.length}/36 activos · ${tf === '1d' ? '1D' : '4H'} · ${fmtTime(cached.at)}`, '#10b981');
+            }
+            return;
+        }
+
+        state.rsi.busy = true;
+        state.rsi.error = null;
+        const button = document.getElementById('mh-rsi-scan');
+        if (button) button.disabled = true;
+        setRsiStatus(`⏳ Escaneando 36 pares en ${tf === '1d' ? '1D' : '4H'}… 0/36`, '#f59e0b');
+
+        const symbols = RSI_SYMBOLS.map((symbol) => `${symbol}USDT`);
+        const results = await fetchKlinesBatch(symbols, tf, 40, (done, total) => {
+            if (done === total || done % 6 === 0) {
+                setRsiStatus(`⏳ Escaneando 36 pares en ${tf === '1d' ? '1D' : '4H'}… ${done}/${total}`, '#f59e0b');
+            }
+        }, force);
+
+        const rows = [];
+        let failed = 0;
+        results.forEach((result, index) => {
+            const ticker = RSI_SYMBOLS[index];
+            if (result.status !== 'fulfilled' || !result.value || result.value.length < 15) {
+                failed += 1;
+                return;
+            }
+            const klines = result.value;
+            const closes = klines.map((item) => item.close);
+            const rsi = rsiWilder(closes, 14);
+            if (rsi == null) {
+                failed += 1;
+                return;
+            }
+            rows.push({
+                ticker,
+                symbol: `${ticker}USDT`,
+                rsi,
+                change: change24h(klines, tf),
+                price: closes[closes.length - 1]
+            });
+        });
+
+        const now = Date.now();
+        state.rsi.at = now;
+        state.rsi.cache[tf] = rows.length ? { at: now, rows } : { at: 0, rows: [] };
+        state.rsi.busy = false;
+        if (button) button.disabled = false;
+
+        if (state.rsi.tf !== tf) {
+            loadRsi(false);
+            return;
+        }
+
+        state.rsi.rows = rows;
+        state.rsi.rowsTf = tf;
+        renderRsi();
+        if (rows.length) {
+            setRsiStatus(
+                `${failed ? '⚠️' : '✅'} ${rows.length}/36 activos · ${tf === '1d' ? '1D' : '4H'} · ${fmtTime(Date.now())}${failed ? ` · ${failed} sin datos` : ''}`,
+                failed ? '#f59e0b' : '#10b981'
+            );
+        } else {
+            setRsiStatus('⚠️ No se pudieron cargar velas de Binance. Prueba de nuevo en unos segundos.', '#ef4444');
+        }
+    }
+
+    function renderRsi() {
+        drawRsiCanvas();
+        renderRsiSummary();
+    }
+
+    function renderRsiSummary() {
+        const box = document.getElementById('mh-rsi-summary');
+        if (!box) return;
+        const rows = state.rsi.rows || [];
+        if (!rows.length) {
+            box.innerHTML = '<div class="mh-empty">Sin datos todavía. Pulsa “Escanear Mercado”.</div>';
+            return;
+        }
+        const overAll = rows.filter((row) => row.rsi > 70).sort((a, b) => b.rsi - a.rsi);
+        const underAll = rows.filter((row) => row.rsi < 30).sort((a, b) => a.rsi - b.rsi);
+        const over = overAll.slice(0, 8);
+        const under = underAll.slice(0, 8);
+        const neutral = rows.length - overAll.length - underAll.length;
+
+        const listHtml = (items, type) => {
+            if (!items.length) {
+                return `<div class="mh-empty">${type === 'over' ? 'Ningún activo en sobrecompra.' : 'Ningún activo en sobreventa.'}</div>`;
+            }
+            return items.map((row) => `
+                <div class="mh-list-row">
+                    <span class="mh-list-ticker">${esc(row.ticker)}</span>
+                    <span class="mh-list-rsi" style="color:${type === 'over' ? '#ef4444' : '#10b981'};">${row.rsi.toFixed(1)}</span>
+                    <span class="mh-list-change" style="color:${colorForPct(row.change)};">${esc(fmtPct(row.change, 2))}</span>
+                </div>
+            `).join('');
+        };
+
+        box.innerHTML = `
+            <div style="display:flex;gap:8px;flex-wrap:wrap;font-size:9px;color:#6b7280;margin-bottom:9px;">
+                <span><strong style="color:#e5e7eb;">${rows.length}</strong> activos</span>
+                <span><strong style="color:#ef4444;">${overAll.length}</strong> sobrecompra</span>
+                <span><strong style="color:#10b981;">${underAll.length}</strong> sobreventa</span>
+                <span><strong style="color:#60a5fa;">${neutral}</strong> neutros</span>
+            </div>
+            <div class="mh-summary-block">
+                <div class="mh-summary-head over"><span>🔴 Top sobrecompradas · RSI &gt; 70</span><span>${overAll.length}</span></div>
+                ${listHtml(over, 'over')}
+            </div>
+            <div class="mh-summary-block">
+                <div class="mh-summary-head under"><span>🟢 Top sobrevendidas · RSI &lt; 30</span><span>${underAll.length}</span></div>
+                ${listHtml(under, 'under')}
+            </div>
+        `;
+    }
+
+    function drawRsiCanvas() {
+        const canvas = document.getElementById('mh-rsi-canvas');
+        if (!canvas) return;
+        const tooltip = document.getElementById('mh-rsi-tooltip');
+        if (tooltip) tooltip.style.display = 'none';
+        const parent = canvas.parentElement;
+        const cssW = Math.max(340, parent ? parent.clientWidth : 700);
+        const cssH = window.innerWidth <= 620 ? 380 : 470;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+        canvas.style.width = '100%';
+        canvas.style.height = cssH + 'px';
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+        ctx.fillStyle = '#090d16';
+        ctx.fillRect(0, 0, cssW, cssH);
+
+        const padL = 44;
+        const padR = 14;
+        const padT = 22;
+        const padB = 34;
+        const plotW = cssW - padL - padR;
+        const plotH = cssH - padT - padB;
+        const y = (rsi) => padT + (1 - rsi / 100) * plotH;
+
+        // Zonas
+        ctx.fillStyle = 'rgba(239,68,68,0.10)';
+        ctx.fillRect(padL, y(100), plotW, y(70) - y(100));
+        ctx.fillStyle = 'rgba(148,163,184,0.045)';
+        ctx.fillRect(padL, y(70), plotW, y(30) - y(70));
+        ctx.fillStyle = 'rgba(16,185,129,0.10)';
+        ctx.fillRect(padL, y(30), plotW, y(0) - y(30));
+
+        // Grid horizontal
+        ctx.strokeStyle = '#1f2937';
+        ctx.lineWidth = 1;
+        [0, 30, 50, 70, 100].forEach((level) => {
+            const yy = y(level);
+            ctx.beginPath();
+            ctx.moveTo(padL, yy);
+            ctx.lineTo(cssW - padR, yy);
+            ctx.stroke();
+            ctx.fillStyle = '#6b7280';
+            ctx.font = '9px sans-serif';
+            ctx.textAlign = 'right';
+            ctx.fillText(String(level), padL - 6, yy + 3);
+        });
+
+        // Etiquetas de zona
+        ctx.font = '8.5px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillStyle = 'rgba(252,165,165,.75)';
+        ctx.fillText('SOBRECOMPRA >70', padL + 6, y(88));
+        ctx.fillStyle = 'rgba(148,163,184,.65)';
+        ctx.fillText('NEUTRAL 30–70', padL + 6, y(50));
+        ctx.fillStyle = 'rgba(110,231,183,.75)';
+        ctx.fillText('SOBREVENTA <30', padL + 6, y(14));
+
+        const rows = state.rsi.rows || [];
+        state.rsi.points = [];
+        if (!rows.length) {
+            ctx.fillStyle = '#6b7280';
+            ctx.font = '12px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('Escanea el mercado para ver el mapa de RSI.', cssW / 2, cssH / 2);
+            return;
+        }
+
+        const changes = rows.map((row) => row.change).filter((value) => value != null);
+        let minX = Math.min(0, ...changes);
+        let maxX = Math.max(0, ...changes);
+        if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+            minX = -2;
+            maxX = 2;
+        }
+        const xPad = Math.max((maxX - minX) * 0.15, 1);
+        minX -= xPad;
+        maxX += xPad;
+        if (maxX - minX < 1) {
+            minX -= 0.5;
+            maxX += 0.5;
+        }
+        const x = (change) => padL + ((change - minX) / (maxX - minX)) * plotW;
+
+        // Grid vertical
+        [minX, 0, maxX].forEach((change) => {
+            const xx = x(change);
+            ctx.strokeStyle = change === 0 ? '#374151' : '#1f2937';
+            ctx.beginPath();
+            ctx.moveTo(xx, padT);
+            ctx.lineTo(xx, padT + plotH);
+            ctx.stroke();
+            ctx.fillStyle = '#6b7280';
+            ctx.font = '9px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(`${change >= 0 ? '+' : ''}${change.toFixed(1)}%`, xx, padT + plotH + 14);
+        });
+
+        ctx.fillStyle = '#6b7280';
+        ctx.font = '9px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Cambio 24h (%)', padL + plotW / 2, cssH - 8);
+
+        const occupied = [];
+        rows.forEach((row, index) => {
+            if (row.change == null) return;
+            const px = x(row.change);
+            const py = y(row.rsi);
+            const radius = 5.5;
+            const color = row.rsi > 70 ? '#ef4444' : (row.rsi < 30 ? '#10b981' : '#60a5fa');
+
+            ctx.beginPath();
+            ctx.arc(px, py, radius, 0, Math.PI * 2);
+            ctx.fillStyle = color;
+            ctx.globalAlpha = 0.9;
+            ctx.fill();
+            ctx.globalAlpha = 1;
+            ctx.strokeStyle = 'rgba(255,255,255,.28)';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+
+            // Etiqueta con evitación simple de colisiones.
+            const label = row.ticker;
+            ctx.font = 'bold 8px sans-serif';
+            const textW = ctx.measureText(label).width;
+            const candidates = [
+                [px + 8, py - 7, 'left'],
+                [px + 8, py + 11, 'left'],
+                [px - 8 - textW, py - 7, 'left'],
+                [px - 8 - textW, py + 11, 'left'],
+                [px - textW / 2, py - 13, 'left']
+            ];
+            let chosen = null;
+            for (const candidate of candidates) {
+                const [lx, ly] = candidate;
+                const rect = { x: lx - 1, y: ly - 8, w: textW + 2, h: 10 };
+                if (rect.x < padL + 1 || rect.x + rect.w > cssW - padR - 1) continue;
+                if (rect.y < padT + 1 || rect.y + rect.h > padT + plotH - 1) continue;
+                const collision = occupied.some((other) => (
+                    rect.x < other.x + other.w && rect.x + rect.w > other.x &&
+                    rect.y < other.y + other.h && rect.y + rect.h > other.y
+                ));
+                if (!collision) {
+                    chosen = { x: lx, y: ly, rect };
+                    break;
+                }
+            }
+            if (!chosen) {
+                chosen = { x: px + 8, y: py - 7, rect: { x: px + 7, y: py - 15, w: textW + 2, h: 10 } };
+            }
+            occupied.push(chosen.rect);
+            ctx.fillStyle = '#d1d5db';
+            ctx.textAlign = 'left';
+            ctx.fillText(label, chosen.x, chosen.y);
+
+            state.rsi.points.push({
+                x: px,
+                y: py,
+                radius,
+                ticker: row.ticker,
+                rsi: row.rsi,
+                change: row.change,
+                price: row.price,
+                zone: row.rsi > 70 ? 'Sobrecompra' : (row.rsi < 30 ? 'Sobreventa' : 'Neutral')
+            });
+        });
+    }
+
+    function hideRsiTooltip() {
+        const tooltip = document.getElementById('mh-rsi-tooltip');
+        if (tooltip) tooltip.style.display = 'none';
+        const canvas = document.getElementById('mh-rsi-canvas');
+        if (canvas) canvas.style.cursor = 'crosshair';
+    }
+
+    function showRsiTooltip(point, event) {
+        const tooltip = document.getElementById('mh-rsi-tooltip');
+        const canvas = document.getElementById('mh-rsi-canvas');
+        if (!tooltip || !canvas) return;
+        const wrap = canvas.parentElement;
+        if (!wrap) return;
+        const rect = canvas.getBoundingClientRect();
+        const wrapRect = wrap.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        const zoneColor = point.rsi > 70 ? '#ef4444' : (point.rsi < 30 ? '#10b981' : '#60a5fa');
+        tooltip.innerHTML = `
+            <div><strong>${esc(point.ticker)}</strong> · ${esc(state.rsi.tf === '1d' ? '1D' : '4H')}</div>
+            <div>RSI: <strong style="color:${zoneColor};">${point.rsi.toFixed(1)}</strong> · ${esc(point.zone)}</div>
+            <div>24h: <strong style="color:${colorForPct(point.change)};">${esc(fmtPct(point.change, 2))}</strong></div>
+            <div>Precio: <strong>${esc(fmtPrice(point.price))}</strong></div>
+        `;
+        tooltip.style.display = 'block';
+        const tw = tooltip.offsetWidth;
+        const th = tooltip.offsetHeight;
+        let left = x + 14;
+        let top = y - 10;
+        if (left + tw > wrapRect.width - 4) left = x - tw - 14;
+        if (top + th > wrapRect.height - 4) top = wrapRect.height - th - 4;
+        if (top < 4) top = 4;
+        tooltip.style.left = Math.max(4, left) + 'px';
+        tooltip.style.top = top + 'px';
+    }
+
+    document.getElementById('mh-rsi-canvas').addEventListener('mousemove', (event) => {
+        const canvas = event.currentTarget;
+        const rect = canvas.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        let best = null;
+        let bestDistance = 14;
+        (state.rsi.points || []).forEach((point) => {
+            const distance = Math.hypot(point.x - x, point.y - y);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = point;
+            }
+        });
+        if (best) {
+            canvas.style.cursor = 'pointer';
+            showRsiTooltip(best, event);
+        } else {
+            hideRsiTooltip();
+        }
+    });
+    document.getElementById('mh-rsi-canvas').addEventListener('mouseleave', hideRsiTooltip);
+
+    document.getElementById('mh-rsi-scan').addEventListener('click', () => loadRsi(true));
+    modal.querySelectorAll('[data-mh-tf]').forEach((button) => {
+        button.addEventListener('click', () => {
+            const tf = button.getAttribute('data-mh-tf');
+            if (tf === state.rsi.tf) return;
+            const previous = state.rsi.tf;
+            setRsiTf(tf);
+            if (state.rsi.busy) {
+                state.rsi.rows = [];
+                state.rsi.points = [];
+                renderRsi();
+                setRsiStatus(`⏳ Terminando escaneo ${previous === '1d' ? '1D' : '4H'}… después se cargará ${tf === '1d' ? '1D' : '4H'}.`, '#f59e0b');
+            } else {
+                loadRsi(false);
+            }
+        });
+    });
+
+    // ------------------------------------------------------------------------
+    // Pestaña 2 · Altseason y dominancia
+    // ------------------------------------------------------------------------
+    function setAltStatus(html, color) {
+        const el = document.getElementById('mh-alt-status');
+        if (!el) return;
+        el.innerHTML = html;
+        el.style.color = color || '#9ca3af';
+    }
+
+    async function fetchGlobal(force) {
+        const bucket = force ? 'force-' + Date.now() : 'g' + Math.floor(Date.now() / 300000);
+        const data = await rFetch('https://api.coingecko.com/api/v3/global', 22000, bucket);
+        const root = data && data.data ? data.data : data;
+        if (!root) throw new Error('CoinGecko global sin datos');
+        return {
+            btcDominance: num(root.market_cap_percentage && root.market_cap_percentage.btc),
+            ethDominance: num(root.market_cap_percentage && root.market_cap_percentage.eth),
+            totalMarketCap: num(root.total_market_cap && root.total_market_cap.usd),
+            change24h: num(root.market_cap_change_percentage_24h_usd)
+        };
+    }
+
+    function globalScenario(global) {
+        if (!global) {
+            return 'CoinGecko no respondió: la dominancia BTC/ETH no está disponible. El índice altseason se calcula igualmente con Binance.';
+        }
+        const btc = global.btcDominance;
+        const change = global.change24h;
+        const dominanceText = btc == null
+            ? 'Dominancia BTC no disponible.'
+            : (btc >= 55
+                ? `BTC.D ${btc.toFixed(1)}%: dominancia alta, el capital está concentrado en Bitcoin y las altcoins necesitan rotación para despegar.`
+                : (btc >= 50
+                    ? `BTC.D ${btc.toFixed(1)}%: dominancia media, entorno mixto; conviene vigilar la rotación hacia altcoins.`
+                    : `BTC.D ${btc.toFixed(1)}%: dominancia baja, entorno más favorable para altcoins.`));
+        const riskText = change == null
+            ? ''
+            : (change >= 0
+                ? ` Market cap global ${fmtPct(change, 2)} en 24h: risk-on, entra dinero al mercado.`
+                : ` Market cap global ${fmtPct(change, 2)} en 24h: risk-off, el mercado pierde capital.`);
+        return dominanceText + riskText;
+    }
+
+    async function loadAltseason(force) {
+        if (state.alt.busy) return;
+        const altCached = state.alt.data && (Date.now() - state.alt.at) < 300000;
+        const globalCached = state.alt.global && (Date.now() - state.alt.globalAt) < 300000;
+        if (!force && altCached && globalCached) {
+            renderAltseason();
+            return;
+        }
+
+        state.alt.busy = true;
+        const button = document.getElementById('mh-alt-refresh');
+        if (button) button.disabled = true;
+        setAltStatus('⏳ Descargando 30 altcoins + BTC (90 días)…', '#f59e0b');
+
+        const globalPromise = (!globalCached || force)
+            ? fetchGlobal(force).catch((error) => ({ error: error.message || 'Error' }))
+            : Promise.resolve(state.alt.global);
+
+        let data = (!force && altCached) ? state.alt.data : null;
+        if (!data) {
+            const symbols = ['BTCUSDT'].concat(ALT_SYMBOLS.map((symbol) => `${symbol}USDT`));
+            const results = await fetchKlinesBatch(symbols, '1d', 91, (done, total) => {
+                if (done === total || done % 6 === 0) {
+                    setAltStatus(`⏳ Descargando 30 altcoins + BTC… ${done}/${total}`, '#f59e0b');
+                }
+            }, force);
+
+            const btcResult = results[0];
+            const btcKlines = btcResult && btcResult.status === 'fulfilled' ? btcResult.value : [];
+            const btcReturn = returnPct(btcKlines);
+            const rows = [];
+            let failed = 0;
+            ALT_SYMBOLS.forEach((symbol, index) => {
+                const result = results[index + 1];
+                if (!result || result.status !== 'fulfilled' || !result.value || result.value.length < 30) {
+                    failed += 1;
+                    return;
+                }
+                const ret = returnPct(result.value);
+                if (ret == null) {
+                    failed += 1;
+                    return;
+                }
+                rows.push({
+                    symbol,
+                    ret,
+                    relative: btcReturn == null ? null : ret - btcReturn
+                });
+            });
+
+            const valid = btcReturn == null ? [] : rows.filter((row) => row.relative != null);
+            const outperform = valid.filter((row) => row.ret > btcReturn).length;
+            data = {
+                btcReturn,
+                rows,
+                validCount: valid.length,
+                failed,
+                index: valid.length ? Math.round((outperform / valid.length) * 100) : null
+            };
+            state.alt.data = data;
+            state.alt.at = data.btcReturn != null ? Date.now() : 0;
+        }
+        renderAltseason();
+        if (!globalCached || force) {
+            setAltStatus('✅ Altseason calculado · completando dominancia de CoinGecko…', '#f59e0b');
+        }
+
+        const global = await globalPromise;
+        if (global && !global.error) {
+            state.alt.global = global;
+            state.alt.globalAt = Date.now();
+        }
+
+        state.alt.busy = false;
+        if (button) button.disabled = false;
+        state.alt.error = global && global.error ? global.error : null;
+
+        renderAltseason();
+        if (data.btcReturn == null) {
+            setAltStatus('⚠️ No se pudo cargar BTCUSDT; el índice altseason no está disponible.', '#ef4444');
+        } else {
+            const label = data.index == null ? 'N/D' : `${data.index}/100`;
+            setAltStatus(
+                `${data.failed ? '⚠️' : '✅'} ${data.validCount}/${ALT_SYMBOLS.length} altcoins · Altseason ${label} · BTC 90D ${fmtPct(data.btcReturn, 1)} · ${fmtTime(Date.now())}`,
+                data.failed ? '#f59e0b' : '#10b981'
+            );
+        }
+    }
+
+    function statCard(label, value, sub, color) {
+        return `<div class="mh-stat">
+            <div class="mh-stat-label">${esc(label)}</div>
+            <div class="mh-stat-value" style="color:${color || '#e5e7eb'};">${esc(value)}</div>
+            <div class="mh-stat-sub">${esc(sub)}</div>
+        </div>`;
+    }
+
+    function renderAltseason() {
+        const global = state.alt.global;
+        const stats = document.getElementById('mh-global-stats');
+        if (stats) {
+            stats.innerHTML = [
+                statCard('BTC.D', global && global.btcDominance != null ? `${global.btcDominance.toFixed(2)}%` : 'N/D', 'Dominancia BTC', global && global.btcDominance != null ? '#f59e0b' : '#9ca3af'),
+                statCard('ETH.D', global && global.ethDominance != null ? `${global.ethDominance.toFixed(2)}%` : 'N/D', 'Dominancia ETH', global && global.ethDominance != null ? '#60a5fa' : '#9ca3af'),
+                statCard('Market Cap global', global && global.totalMarketCap != null ? fmtUsd(global.totalMarketCap) : 'N/D', 'Capital total del mercado'),
+                statCard('Cambio 24h', global && global.change24h != null ? fmtPct(global.change24h, 2) : 'N/D', 'Market Cap global', global && global.change24h != null ? colorForPct(global.change24h) : '#9ca3af')
+            ].join('');
+        }
+
+        const note = document.getElementById('mh-global-note');
+        if (note) note.textContent = globalScenario(global);
+
+        renderAltThermometer();
+    }
+
+    function renderAltThermometer() {
+        const box = document.getElementById('mh-alt-thermo');
+        if (!box) return;
+        const data = state.alt.data;
+        if (!data || data.index == null) {
+            box.innerHTML = '<div class="mh-empty">Sin índice altseason. Revisa la conexión con Binance.</div>';
+            renderAltTables();
+            return;
+        }
+        const index = clamp(Math.round(data.index), 0, 100);
+        const scenario = index <= 25 ? 'Bitcoin Season' : (index < 75 ? 'Transición / Rotación' : 'Altcoin Season');
+        const color = index <= 25 ? '#f59e0b' : (index < 75 ? '#93c5fd' : '#10b981');
+        box.innerHTML = `
+            <div class="mh-thermo-head">
+                <div><span class="mh-thermo-value" style="color:${color};">${index}</span><span style="font-size:11px;color:#6b7280;"> / 100</span></div>
+                <div class="mh-thermo-state" style="color:${color};">${scenario}</div>
+            </div>
+            <div class="mh-thermo-track">
+                <div class="mh-seg btc" style="width:25%;">Bitcoin</div>
+                <div class="mh-seg trans" style="width:50%;">Transición / Rotación</div>
+                <div class="mh-seg alt" style="width:25%;">Altseason</div>
+                <div class="mh-thermo-marker" style="left:${index}%;"></div>
+            </div>
+            <div class="mh-thermo-scale"><span>0</span><span>25</span><span>75</span><span>100</span></div>
+            <div class="mh-note" style="margin-top:8px;">El <strong style="color:#e5e7eb;">${index}%</strong> de las altcoins válidas supera a BTC en 90 días${data.btcReturn != null ? ` (BTC ${fmtPct(data.btcReturn, 1)})` : ''}. ${data.failed ? `${data.failed} activos sin datos suficientes.` : `Muestra: ${data.validCount} altcoins.`}</div>
+        `;
+        renderAltTables();
+    }
+
+    function renderAltTables() {
+        const data = state.alt.data;
+        const strongBox = document.getElementById('mh-alt-strong');
+        const weakBox = document.getElementById('mh-alt-weak');
+        if (!strongBox || !weakBox) return;
+        if (!data || !data.rows || !data.rows.length || data.btcReturn == null) {
+            const empty = '<div class="mh-empty">Sin datos suficientes para comparar con BTC.</div>';
+            strongBox.innerHTML = empty;
+            weakBox.innerHTML = empty;
+            return;
+        }
+
+        const valid = data.rows.filter((row) => row.relative != null);
+        const strong = valid.slice().sort((a, b) => b.relative - a.relative).slice(0, 5);
+        const weak = valid.slice().sort((a, b) => a.relative - b.relative).slice(0, 5);
+
+        const table = (rows) => `
+            <div class="mh-mini-table">
+                <div class="mh-mini-head"><span>#</span><span>Activo</span><span style="text-align:right;">90D</span><span style="text-align:right;">vs BTC</span></div>
+                ${rows.map((row, index) => `
+                    <div class="mh-mini-row">
+                        <span class="mh-mini-rank">${index + 1}</span>
+                        <span class="mh-mini-symbol">${esc(row.symbol)}</span>
+                        <span class="mh-mini-ret" style="color:${colorForPct(row.ret)};">${esc(fmtPct(row.ret, 1))}</span>
+                        <span class="mh-mini-rel" style="color:${colorForPct(row.relative)};">${esc(fmtPp(row.relative))}</span>
+                    </div>
+                `).join('')}
+            </div>
+        `;
+        strongBox.innerHTML = table(strong);
+        weakBox.innerHTML = table(weak);
+    }
+
+    document.getElementById('mh-alt-refresh').addEventListener('click', () => loadAltseason(true));
+
+    // ------------------------------------------------------------------------
+    // Pestaña 3 · Ciclo de Bitcoin
+    // ------------------------------------------------------------------------
+    function setCycleStatus(html, color) {
+        const el = document.getElementById('mh-cycle-status');
+        if (!el) return;
+        el.innerHTML = html;
+        el.style.color = color || '#9ca3af';
+    }
+
+    async function loadCycle(force) {
+        if (state.cycle.busy) return;
+        if (!force && state.cycle.data && (Date.now() - state.cycle.at) < 600000) {
+            renderCycle();
+            return;
+        }
+
+        state.cycle.busy = true;
+        const button = document.getElementById('mh-cycle-refresh');
+        if (button) button.disabled = true;
+        setCycleStatus('⏳ Cargando 260 velas semanales y 400 diarias de BTCUSDT…', '#f59e0b');
+
+        const bucket = force ? 'force-' + Date.now() : 'c' + Math.floor(Date.now() / 600000);
+        const [weeklyResult, dailyResult] = await Promise.allSettled([
+            rFetch(klineUrl('BTCUSDT', '1w', 260), 25000, bucket),
+            rFetch(klineUrl('BTCUSDT', '1d', 400), 25000, bucket)
+        ]);
+
+        const weekly = weeklyResult.status === 'fulfilled' ? parseKlines(weeklyResult.value) : [];
+        const daily = dailyResult.status === 'fulfilled' ? parseKlines(dailyResult.value) : [];
+        const weeklyCloses = weekly.map((item) => item.close);
+        const dailyCloses = daily.map((item) => item.close);
+        const current = dailyCloses.length ? dailyCloses[dailyCloses.length - 1] : (weeklyCloses.length ? weeklyCloses[weeklyCloses.length - 1] : null);
+        const sma200w = sma(weeklyCloses, 200);
+        const sma111 = sma(dailyCloses, 111);
+        const sma350 = sma(dailyCloses, 350);
+        const piTrigger = sma350 != null ? sma350 * 2 : null;
+        const piDistance = sma111 != null && piTrigger != null ? ((sma111 / piTrigger) - 1) * 100 : null;
+        const piAlert = sma111 != null && piTrigger != null && sma111 >= piTrigger;
+        const ratio = current != null && sma200w != null ? current / sma200w : null;
+
+        let band = null;
+        let bandColor = '#9ca3af';
+        if (ratio != null) {
+            if (ratio < 1.2) {
+                band = '<1.2x · Acumulación extrema';
+                bandColor = '#10b981';
+            } else if (ratio <= 2) {
+                band = '1.2x–2.0x · Zona justa';
+                bandColor = '#60a5fa';
+            } else if (ratio <= 3) {
+                band = '2.0x–3.0x · Expansión';
+                bandColor = '#f59e0b';
+            } else {
+                band = '>3.0x · Burbuja';
+                bandColor = '#ef4444';
+            }
+        }
+
+        const now = Date.now();
+        const daysSinceHalving = Math.max(0, Math.floor((now - HALVING_LAST) / 86400000));
+        const daysToNext = Math.max(0, Math.ceil((HALVING_NEXT - now) / 86400000));
+        const cycleProgress = clamp(((now - HALVING_LAST) / (HALVING_NEXT - HALVING_LAST)) * 100, 0, 100);
+
+        const data = {
+            weekly,
+            daily,
+            current,
+            sma200w,
+            sma111,
+            sma350,
+            piTrigger,
+            piDistance,
+            piAlert,
+            ratio,
+            band,
+            bandColor,
+            daysSinceHalving,
+            daysToNext,
+            cycleProgress
+        };
+
+        state.cycle.data = data;
+        state.cycle.at = (weekly.length || daily.length) ? Date.now() : 0;
+        state.cycle.busy = false;
+        if (button) button.disabled = false;
+
+        renderCycle();
+        const errors = [];
+        if (!weekly.length) errors.push('semanales');
+        if (!daily.length) errors.push('diarias');
+        if (errors.length) setCycleStatus(`⚠️ Sin velas ${errors.join(' y ')}: algunos cálculos aparecen como N/D.`, '#f59e0b');
+        else setCycleStatus(`✅ Actualizado · ${fmtTime(Date.now())}`, '#10b981');
+    }
+
+    function cycleCard(label, value, sub, badge, accent, extraHtml) {
+        return `<div class="mh-cycle-card" style="--mh-accent:${accent || '#374151'};">
+            <div class="mh-cycle-label">${esc(label)}</div>
+            <div class="mh-cycle-value">${value}</div>
+            <div class="mh-cycle-sub">${sub}</div>
+            ${badge ? `<div class="mh-cycle-badge" style="color:${accent};background:${accent}18;border:1px solid ${accent}55;">${badge}</div>` : ''}
+            ${extraHtml || ''}
+        </div>`;
+    }
+
+    function renderCycle() {
+        const box = document.getElementById('mh-cycle-cards');
+        if (!box) return;
+        const data = state.cycle.data;
+        if (!data) {
+            box.innerHTML = '<div class="mh-empty">Sin datos del ciclo todavía.</div>';
+            drawCycleCanvas();
+            return;
+        }
+
+        const smaValue = data.sma200w != null ? fmtPrice(data.sma200w) : 'N/D';
+        const distance200 = data.current != null && data.sma200w != null ? ((data.current / data.sma200w) - 1) * 100 : null;
+        const distance200Color = distance200 != null ? (distance200 >= 0 ? '#10b981' : '#ef4444') : '#9ca3af';
+
+        const piValue = data.piTrigger != null ? fmtPrice(data.piTrigger) : 'N/D';
+        const piSub = data.sma111 != null && data.piDistance != null
+            ? `111D ${fmtPrice(data.sma111)} · distancia al cruce ${fmtPct(data.piDistance, 1)}`
+            : 'Sin datos diarios suficientes para la 111D/350D.';
+        const piAccent = data.piAlert ? '#ef4444' : '#10b981';
+
+        const halvingProgress = clamp(data.cycleProgress, 0, 100);
+        const halvingValue = `${data.daysSinceHalving.toLocaleString('en-US')} días`;
+        const halvingSub = `${data.daysToNext.toLocaleString('en-US')} días para el próximo halving estimado (abril 2028).`;
+
+        const valuationValue = data.ratio != null ? `${data.ratio.toFixed(2)}x` : 'N/D';
+        const valuationSub = data.band || 'Sin media de 200 semanas.';
+
+        box.innerHTML = [
+            cycleCard(
+                '200W SMA · piso de ciclo',
+                smaValue,
+                data.current != null && data.sma200w != null
+                    ? `BTC ${fmtPrice(data.current)} · <span style="color:${distance200Color};">${fmtPct(distance200, 1)}</span> sobre la media`
+                    : 'Sin datos suficientes.',
+                data.band || null,
+                data.bandColor || '#f59e0b'
+            ),
+            cycleCard(
+                'Pi Cycle Top · 111D vs 2×350D',
+                piValue,
+                piSub,
+                data.piAlert ? '🔴 Zona de cruce / alerta' : '🟢 Lejos de techo',
+                piAccent
+            ),
+            cycleCard(
+                'Ciclo del halving',
+                halvingValue,
+                halvingSub,
+                `Progreso ${halvingProgress.toFixed(1)}%`,
+                '#a78bfa',
+                `<div class="mh-progress"><i style="width:${halvingProgress}%;background:#a78bfa;"></i></div>`
+            ),
+            cycleCard(
+                'Valoración vs 200W SMA',
+                valuationValue,
+                valuationSub,
+                data.band || null,
+                data.bandColor || '#9ca3af'
+            )
+        ].join('');
+
+        drawCycleCanvas();
+    }
+
+    function drawCycleCanvas() {
+        const canvas = document.getElementById('mh-cycle-canvas');
+        if (!canvas) return;
+        const parent = canvas.parentElement;
+        const cssW = Math.max(340, parent ? parent.clientWidth : 700);
+        const cssH = window.innerWidth <= 620 ? 320 : 380;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+        canvas.style.width = '100%';
+        canvas.style.height = cssH + 'px';
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+        ctx.fillStyle = '#090d16';
+        ctx.fillRect(0, 0, cssW, cssH);
+
+        const data = state.cycle.data;
+        const weekly = data && data.weekly ? data.weekly : [];
+        if (weekly.length < 2) {
+            ctx.fillStyle = '#6b7280';
+            ctx.font = '12px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('Sin velas semanales suficientes de BTCUSDT.', cssW / 2, cssH / 2);
+            return;
+        }
+
+        const padL = 52;
+        const padR = 14;
+        const padT = 22;
+        const padB = 34;
+        const plotW = cssW - padL - padR;
+        const plotH = cssH - padT - padB;
+        const closes = weekly.map((item) => item.close);
+        const smaValues = smaSeries(closes, 200);
+        const sma200w = data && data.sma200w != null ? data.sma200w : null;
+        const current = data && data.current != null ? data.current : closes[closes.length - 1];
+        const bands = sma200w != null ? [sma200w * 1.2, sma200w * 2, sma200w * 3] : [];
+        const allValues = closes.concat(smaValues.filter((value) => value != null)).concat(bands).concat(current ? [current] : []);
+        const positive = allValues.filter((value) => Number.isFinite(value) && value > 0);
+        if (!positive.length) return;
+
+        const logMin = Math.log10(Math.min(...positive));
+        const logMax = Math.log10(Math.max(...positive));
+        const span = (logMax - logMin) || 1;
+        const y = (value) => padT + (1 - (Math.log10(value) - logMin) / span) * plotH;
+        const x = (index) => padL + (index / (weekly.length - 1)) * plotW;
+
+        // Grid horizontal logarítmica
+        ctx.strokeStyle = '#1f2937';
+        ctx.lineWidth = 1;
+        for (let i = 0; i <= 4; i += 1) {
+            const value = Math.pow(10, logMin + (span * i) / 4);
+            const yy = y(value);
+            ctx.beginPath();
+            ctx.moveTo(padL, yy);
+            ctx.lineTo(cssW - padR, yy);
+            ctx.stroke();
+            ctx.fillStyle = '#6b7280';
+            ctx.font = '9px sans-serif';
+            ctx.textAlign = 'right';
+            ctx.fillText(fmtPrice(value), padL - 6, yy + 3);
+        }
+
+        // Bandas de valoración
+        const bandColors = ['#10b981', '#facc15', '#ef4444'];
+        const bandLabels = ['1.2x', '2.0x', '3.0x'];
+        bands.forEach((value, index) => {
+            const yy = y(value);
+            ctx.strokeStyle = bandColors[index];
+            ctx.globalAlpha = 0.65;
+            ctx.setLineDash([5, 4]);
+            ctx.beginPath();
+            ctx.moveTo(padL, yy);
+            ctx.lineTo(cssW - padR, yy);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = bandColors[index];
+            ctx.font = '8px sans-serif';
+            ctx.textAlign = 'left';
+            ctx.fillText(bandLabels[index], padL + 4, yy - 3);
+        });
+
+        // Línea de precio
+        ctx.beginPath();
+        closes.forEach((value, index) => {
+            if (index === 0) ctx.moveTo(x(index), y(value));
+            else ctx.lineTo(x(index), y(value));
+        });
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        // 200W SMA
+        ctx.beginPath();
+        let started = false;
+        smaValues.forEach((value, index) => {
+            if (value == null) return;
+            if (!started) {
+                ctx.moveTo(x(index), y(value));
+                started = true;
+            } else {
+                ctx.lineTo(x(index), y(value));
+            }
+        });
+        if (started) {
+            ctx.strokeStyle = '#f59e0b';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+        }
+
+        // Punto actual
+        if (current) {
+            const lastIndex = weekly.length - 1;
+            const px = x(lastIndex);
+            const py = y(current);
+            ctx.beginPath();
+            ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+            ctx.fillStyle = '#22d3ee';
+            ctx.fill();
+            ctx.fillStyle = '#e5e7eb';
+            ctx.font = 'bold 9px sans-serif';
+            ctx.textAlign = 'right';
+            ctx.fillText(fmtPrice(current), px - 7, py - 6);
+        }
+
+        // Línea del halving 2024 si cae dentro del rango
+        const firstTime = weekly[0].t;
+        const lastTime = weekly[weekly.length - 1].t;
+        if (HALVING_LAST >= firstTime && HALVING_LAST <= lastTime && lastTime > firstTime) {
+            const ratioX = (HALVING_LAST - firstTime) / (lastTime - firstTime);
+            const hx = padL + ratioX * plotW;
+            ctx.strokeStyle = '#a78bfa';
+            ctx.setLineDash([3, 4]);
+            ctx.beginPath();
+            ctx.moveTo(hx, padT);
+            ctx.lineTo(hx, padT + plotH);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = '#c4b5fd';
+            ctx.font = '8px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('Halving 2024', hx, padT + 10);
+        }
+
+        // Etiquetas X
+        ctx.fillStyle = '#6b7280';
+        ctx.font = '9px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(fmtDate(firstTime), padL, cssH - 12);
+        ctx.textAlign = 'center';
+        ctx.fillText(fmtDate(weekly[Math.floor(weekly.length / 2)].t), padL + plotW / 2, cssH - 12);
+        ctx.textAlign = 'right';
+        ctx.fillText(fmtDate(lastTime), cssW - padR, cssH - 12);
+
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#9ca3af';
+        ctx.font = '9px sans-serif';
+        ctx.fillText('Escala logarítmica · cierres semanales', padL, 13);
+    }
+
+    document.getElementById('mh-cycle-refresh').addEventListener('click', () => loadCycle(true));
+
+    // ------------------------------------------------------------------------
+    // Resize
+    // ------------------------------------------------------------------------
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+        if (!state.open) return;
+        window.clearTimeout(resizeTimer);
+        resizeTimer = window.setTimeout(() => {
+            if (state.tab === '1' && state.rsi.rows.length) drawRsiCanvas();
+            if (state.tab === '3' && state.cycle.data) drawCycleCanvas();
+        }, 180);
+    });
+
+    // ------------------------------------------------------------------------
+    // Dock y arranque
+    // ------------------------------------------------------------------------
+    function installDockButton() {
+        if (document.getElementById(DOCK_BTN_ID)) return true;
+        const dock = document.getElementById('master-unified-bottom-dock');
+        if (!dock) return false;
+        const button = document.createElement('button');
+        button.id = DOCK_BTN_ID;
+        button.type = 'button';
+        button.className = 'dock-btn';
+        button.title = 'Abrir Heatmaps & Ciclo: RSI, altseason y ciclo Bitcoin';
+        button.style.borderColor = '#a78bfa';
+        button.innerHTML = '<span class="dock-icon">🗺️</span><span class="dock-label">Heatmaps & Ciclo</span>';
+        button.addEventListener('click', () => openModal());
+        dock.appendChild(button);
+        return true;
+    }
+
+    if (!installDockButton()) {
+        let attempts = 0;
+        const watcher = window.setInterval(() => {
+            attempts += 1;
+            if (installDockButton() || attempts >= 25) window.clearInterval(watcher);
+        }, 400);
+    }
+
+    setRsiTf('4h');
+    renderRsiSummary();
+    renderAltseason();
+    renderCycle();
+
+    if (['#heatmaps', '#macro-heatmaps', '#macroheatmaps', '#ciclo'].includes(window.location.hash)) {
+        openModal();
+    }
+
+    window.MacroHeatmaps = Object.freeze({
+        open: openModal,
+        close: closeModal,
+        getState: () => ({
+            open: state.open,
+            tab: state.tab,
+            rsiTf: state.rsi.tf,
+            rsiRows: state.rsi.rows.length,
+            altIndex: state.alt.data ? state.alt.data.index : null,
+            cycleReady: !!state.cycle.data
+        })
+    });
+})();
