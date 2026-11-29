@@ -10840,6 +10840,7 @@
 
   function loadTradingViewWidget() {
     if (activeTab !== 'TV' || !tvBox) return;
+    if (window.__tcsTvMode === 'quant') return;
 
     if (tcsIsContract(currentAsset)) {
       tvWidgetBuilding = false;
@@ -10892,7 +10893,7 @@
     tvBox.dataset.tcsTvKey = key;
     tvBox.innerHTML = '<div id="tv_chart_inner_target" style="height:100%;width:100%;"></div>';
 
-    let studies = ['MAExp@tv-basicstudies', 'RSI@tv-basicstudies', 'MACD@tv-basicstudies'];
+    let studies = ['MAExp@tv-basicstudies', 'VWAP@tv-basicstudies', 'RSI@tv-basicstudies'];
     if (currentTvPreset === 'VOLATILITY') {
       studies = ['BB@tv-basicstudies', 'IchimokuCloud@tv-basicstudies', 'StochasticRSI@tv-basicstudies'];
     } else if (currentTvPreset === 'FLOW') {
@@ -28102,4 +28103,1421 @@
     renderAll();
     renderChecklistState();
     setFormStatus('Se guarda en este navegador. Exporta CSV/JSON para respaldar.', '#6b7280');
+})();
+
+// ============================================================================
+// TRADINGVIEW PANEL · MODO QUANT PRO (LIGHTWEIGHT CHARTS + BINANCE LIVE)
+// Extensión auto-inyectable del panel #tcs-view-tv. No elimina el widget
+// oficial: añade una barra de modos y un gráfico Quant Pro con indicadores.
+// ============================================================================
+(function initTradingViewQuantPro() {
+    'use strict';
+
+    const VIEW_ID = 'tcs-view-tv';
+    const WRAP_ID = 'tcs-quant-pro';
+    const STYLE_ID = 'tq-quant-styles';
+    const IND_KEY = 'crypto_quant_pro_indicators_v1';
+    const STATE_KEY = 'crypto_quant_pro_state_v1';
+    const LWC_URL = 'https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js';
+
+    if (document.getElementById(WRAP_ID)) return;
+
+    const view = document.getElementById(VIEW_ID);
+    const tvBox = document.getElementById('tcs-tv-widget-box');
+    if (!view || !tvBox) return;
+    const officialControls = tvBox.previousElementSibling;
+
+    const QUICK_PAIRS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'SUIUSDT', 'XRPUSDT', 'BNBUSDT'];
+    const TIMEFRAMES = ['15m', '1h', '4h', '1d'];
+    const DEFAULT_INDICATORS = {
+        emas: true,
+        vwap: true,
+        fvg: true,
+        liquidity: true,
+        atr: true,
+        rsi: true,
+        squeeze: true
+    };
+
+    const state = {
+        mode: 'quant',
+        symbol: 'BTCUSDT',
+        tf: '4h',
+        indicators: { ...DEFAULT_INDICATORS },
+        candles: [],
+        data: null,
+        overlay: { fvgBull: [], fvgBear: [], liquidity: [] },
+        chart: null,
+        oscChart: null,
+        series: {},
+        rsiGuides: [],
+        markers: { rsi: [], squeeze: [] },
+        lib: null,
+        socket: null,
+        socketRetries: 0,
+        socketTimer: null,
+        socketIntentional: false,
+        loading: false,
+        running: false,
+        starting: false,
+        requestId: 0,
+        dataSymbol: '',
+        dataTf: '',
+        lastLength: 0,
+        lastDataAt: 0,
+        lastAtr: null,
+        lastEma200: null,
+        resizeObserver: null,
+        viewObserver: null,
+        overlayRaf: null,
+        syncLock: false,
+        lastUpdate: 0
+    };
+
+    // ------------------------------------------------------------------------
+    // Utilidades
+    // ------------------------------------------------------------------------
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
+    }
+
+    function num(value) {
+        if (value === null || value === undefined || value === '') return null;
+        const n = Number(value);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function clamp(value, min, max) {
+        return Math.min(Math.max(value, min), max);
+    }
+
+    function fmtPrice(value, forceDecimals) {
+        const n = num(value);
+        if (n == null) return '—';
+        const abs = Math.abs(n);
+        const decimals = forceDecimals != null
+            ? forceDecimals
+            : (abs >= 1000 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : 8);
+        return n.toLocaleString('en-US', { maximumFractionDigits: decimals, minimumFractionDigits: Math.min(decimals, 2) });
+    }
+
+    function fmtCompact(value) {
+        const n = num(value);
+        if (n == null) return '—';
+        return new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 }).format(n);
+    }
+
+    function fmtTime(value) {
+        try {
+            return new Date(value).toLocaleTimeString('es-ES', { hour12: false });
+        } catch (error) {
+            return '--:--:--';
+        }
+    }
+
+    function normalizeSymbol(raw) {
+        let text = String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (!text) return '';
+        if (!text.endsWith('USDT')) text += 'USDT';
+        if (text.length < 5 || text.length > 20) return '';
+        return text;
+    }
+
+    async function fetchJson(url, timeoutMs = 20000, bucket = '') {
+        const attempts = [];
+        const local = typeof window.QuantLocalProxy === 'function' ? window.QuantLocalProxy(url) : null;
+        if (local) attempts.push(local);
+        attempts.push(url);
+        attempts.push('https://api.allorigins.win/raw?url=' + encodeURIComponent(url));
+
+        if (window.QuantFetch && typeof window.QuantFetch.first === 'function') {
+            return window.QuantFetch.first(attempts, {
+                timeout: timeoutMs,
+                cacheKey: `tq ${bucket} ${url}`
+            });
+        }
+
+        let lastError = null;
+        for (const target of attempts) {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const response = await fetch(target, { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                return await response.json();
+            } catch (error) {
+                lastError = error;
+            } finally {
+                window.clearTimeout(timer);
+            }
+        }
+        throw lastError || new Error('Sin conexión');
+    }
+
+    function loadState() {
+        try {
+            const saved = JSON.parse(localStorage.getItem(IND_KEY) || 'null');
+            if (saved && typeof saved === 'object') {
+                Object.keys(DEFAULT_INDICATORS).forEach((key) => {
+                    if (typeof saved[key] === 'boolean') state.indicators[key] = saved[key];
+                });
+            }
+        } catch (error) { /* almacenamiento no disponible */ }
+        try {
+            const saved = JSON.parse(localStorage.getItem(STATE_KEY) || 'null');
+            if (saved && typeof saved === 'object') {
+                if (saved.mode === 'official' || saved.mode === 'quant') state.mode = saved.mode;
+                const symbol = normalizeSymbol(saved.symbol || '');
+                if (symbol) state.symbol = symbol;
+                if (TIMEFRAMES.includes(saved.tf)) state.tf = saved.tf;
+            }
+        } catch (error) { /* almacenamiento no disponible */ }
+    }
+
+    function persistIndicators() {
+        try { localStorage.setItem(IND_KEY, JSON.stringify(state.indicators)); } catch (error) { /* sin almacenamiento */ }
+    }
+
+    function persistState() {
+        try {
+            localStorage.setItem(STATE_KEY, JSON.stringify({
+                mode: state.mode,
+                symbol: state.symbol,
+                tf: state.tf
+            }));
+        } catch (error) { /* sin almacenamiento */ }
+    }
+
+    function ensureLightweightCharts() {
+        if (window.LightweightCharts && typeof window.LightweightCharts.createChart === 'function') {
+            return Promise.resolve(window.LightweightCharts);
+        }
+        if (window.__tqLwcPromise) return window.__tqLwcPromise;
+        window.__tqLwcPromise = new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = LWC_URL;
+            script.async = true;
+            script.onload = () => {
+                if (window.LightweightCharts && typeof window.LightweightCharts.createChart === 'function') {
+                    resolve(window.LightweightCharts);
+                } else {
+                    reject(new Error('LightweightCharts no se inicializó'));
+                }
+            };
+            script.onerror = () => reject(new Error('No se pudo cargar LightweightCharts 4.2.1'));
+            document.head.appendChild(script);
+        });
+        return window.__tqLwcPromise;
+    }
+
+    // ------------------------------------------------------------------------
+    // Estilos
+    // ------------------------------------------------------------------------
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        .tq-mode-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; background:#151924; border:1px solid #1f2937; border-radius:8px; padding:7px 10px; margin-bottom:10px; }
+        .tq-mode-label { font-size:9px; text-transform:uppercase; letter-spacing:.06em; color:#6b7280; font-weight:700; }
+        .tq-mode-btn { background:#0b0e14; color:#d1d5db; border:1px solid #374151; border-radius:6px; padding:6px 10px; font-size:10.5px; font-weight:700; cursor:pointer; }
+        .tq-mode-btn:hover { filter:brightness(1.18); border-color:#f59e0b; }
+        .tq-mode-btn.is-active { background:#10b981; color:#000; border-color:#10b981; }
+        .tq-mode-status { font-size:9.5px; color:#6b7280; margin-left:auto; }
+        .tq-toolbar { background:#111827; border:1px solid #1f2937; border-radius:9px; padding:10px 12px; margin-bottom:10px; }
+        .tq-row { display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-bottom:7px; }
+        .tq-row:last-child { margin-bottom:0; }
+        .tq-label { font-size:9px; text-transform:uppercase; letter-spacing:.06em; color:#6b7280; font-weight:700; min-width:70px; }
+        .tq-quick { display:flex; gap:4px; flex-wrap:wrap; }
+        .tq-pair-btn, .tq-tf-btn { background:#0b0e14; color:#d1d5db; border:1px solid #374151; border-radius:5px; padding:4px 8px; font-size:9.5px; font-weight:700; cursor:pointer; }
+        .tq-pair-btn:hover, .tq-tf-btn:hover { border-color:#f59e0b; color:#fcd34d; }
+        .tq-pair-btn.is-active, .tq-tf-btn.is-active { background:#f59e0b; color:#000; border-color:#f59e0b; }
+        .tq-input { background:#0b0e14; border:1px solid #374151; color:#fff; border-radius:5px; padding:5px 8px; font-size:10.5px; width:130px; }
+        .tq-input:focus { outline:none; border-color:#f59e0b; }
+        .tq-load { background:#2563eb; color:#fff; border:none; border-radius:5px; padding:5px 10px; font-size:10px; font-weight:700; cursor:pointer; }
+        .tq-load:hover { filter:brightness(1.15); }
+        .tq-live { font-size:9px; font-weight:800; padding:3px 7px; border-radius:99px; border:1px solid #374151; color:#9ca3af; }
+        .tq-live.live { color:#6ee7b7; border-color:#065f46; background:rgba(16,185,129,.08); }
+        .tq-live.connecting { color:#fcd34d; border-color:#78350f; background:rgba(245,158,11,.08); }
+        .tq-live.error { color:#fca5a5; border-color:#7f1d1d; background:rgba(239,68,68,.08); }
+        .tq-live.paused { color:#9ca3af; }
+        .tq-indicators { gap:10px; }
+        .tq-indicators label { display:inline-flex; align-items:center; gap:4px; font-size:9.5px; color:#d1d5db; cursor:pointer; white-space:nowrap; }
+        .tq-indicators input { accent-color:#f59e0b; }
+        .tq-status { font-size:9.5px; color:#9ca3af; min-height:14px; line-height:1.45; margin-top:5px; }
+        .tq-chart-shell { background:#090d16; border:1px solid #1f2937; border-radius:9px; padding:4px; }
+        .tq-main-wrap { position:relative; width:100%; }
+        #tq-main-chart { width:100%; height:470px; }
+        #tq-overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:2; }
+        #tq-osc-chart { width:100%; height:190px; margin-top:5px; border-top:1px solid #1f2937; }
+        .tq-tactical { position:absolute; top:8px; right:10px; z-index:3; background:rgba(11,14,20,.88); border:1px solid #374151; border-radius:7px; padding:7px 9px; font-size:9px; line-height:1.55; color:#d1d5db; pointer-events:none; min-width:150px; box-shadow:0 6px 18px rgba(0,0,0,.45); }
+        .tq-tactical .tq-t-row { display:flex; justify-content:space-between; gap:10px; }
+        .tq-tactical .tq-t-label { color:#6b7280; }
+        .tq-tactical .tq-t-value { font-weight:800; color:#fff; }
+        .tq-tactical .tq-t-value.up { color:#10b981; }
+        .tq-tactical .tq-t-value.down { color:#ef4444; }
+        .tq-footnote { font-size:9px; color:#6b7280; line-height:1.5; margin-top:7px; }
+        @media (max-width: 760px) {
+            #tq-main-chart { height:340px; }
+            #tq-osc-chart { height:145px; }
+            .tq-label { min-width:100%; }
+            .tq-input { flex:1; min-width:120px; }
+            .tq-tactical { font-size:8px; min-width:130px; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    // ------------------------------------------------------------------------
+    // Barra de modos y contenedor Quant
+    // ------------------------------------------------------------------------
+    const modeBar = document.createElement('div');
+    modeBar.id = 'tq-mode-bar';
+    modeBar.className = 'tq-mode-bar';
+    modeBar.innerHTML = `
+        <span class="tq-mode-label">Modo del panel</span>
+        <button id="tq-mode-official" type="button" class="tq-mode-btn">📺 TradingView Oficial</button>
+        <button id="tq-mode-quant" type="button" class="tq-mode-btn is-active">⚡ Gráfico Quant Pro — Indicadores Custom</button>
+        <span id="tq-mode-status" class="tq-mode-status">Quant Pro · 500 velas + WebSocket Binance</span>
+    `;
+    view.insertBefore(modeBar, view.firstChild);
+
+    const quant = document.createElement('div');
+    quant.id = WRAP_ID;
+    quant.style.display = 'none';
+    quant.innerHTML = `
+        <div class="tq-toolbar">
+            <div class="tq-row">
+                <span class="tq-label">Par</span>
+                <div id="tq-quick-pairs" class="tq-quick">
+                    ${QUICK_PAIRS.map((pair) => `<button type="button" class="tq-pair-btn${pair === state.symbol ? ' is-active' : ''}" data-tq-pair="${pair}">${pair}</button>`).join('')}
+                </div>
+                <input id="tq-symbol-input" class="tq-input" type="text" value="${esc(state.symbol)}" placeholder="BTC o LINK" autocomplete="off" />
+                <button id="tq-symbol-load" type="button" class="tq-load">Cargar par</button>
+                <span id="tq-live-pill" class="tq-live paused">PAUSADO</span>
+            </div>
+            <div class="tq-row">
+                <span class="tq-label">Temporalidad</span>
+                <div id="tq-tf-buttons" class="tq-quick">
+                    ${TIMEFRAMES.map((tf) => `<button type="button" class="tq-tf-btn${tf === state.tf ? ' is-active' : ''}" data-tq-tf="${tf}">${tf}</button>`).join('')}
+                </div>
+                <span id="tq-status" class="tq-status">Listo para cargar el gráfico Quant Pro.</span>
+            </div>
+            <div class="tq-row tq-indicators">
+                <span class="tq-label">Indicadores</span>
+                <label><input type="checkbox" id="tq-ind-emas" ${state.indicators.emas ? 'checked' : ''} /> EMAs (20/50/200)</label>
+                <label><input type="checkbox" id="tq-ind-vwap" ${state.indicators.vwap ? 'checked' : ''} /> VWAP Anclado (W/M)</label>
+                <label><input type="checkbox" id="tq-ind-fvg" ${state.indicators.fvg ? 'checked' : ''} /> FVG (Imbalances)</label>
+                <label><input type="checkbox" id="tq-ind-liquidity" ${state.indicators.liquidity ? 'checked' : ''} /> Liquidez (BSL/SSL)</label>
+                <label><input type="checkbox" id="tq-ind-atr" ${state.indicators.atr ? 'checked' : ''} /> Panel ATR & SL</label>
+                <label><input type="checkbox" id="tq-ind-rsi" ${state.indicators.rsi ? 'checked' : ''} /> RSI + SMA 9 + Divergencias</label>
+                <label><input type="checkbox" id="tq-ind-squeeze" ${state.indicators.squeeze ? 'checked' : ''} /> Squeeze Momentum</label>
+            </div>
+        </div>
+        <div class="tq-chart-shell">
+            <div class="tq-main-wrap">
+                <div id="tq-main-chart"></div>
+                <canvas id="tq-overlay"></canvas>
+                <div id="tq-tactical" class="tq-tactical"></div>
+            </div>
+            <div id="tq-osc-chart"></div>
+        </div>
+        <div class="tq-footnote">Datos: Binance Spot · 500 velas históricas + kline WebSocket. FVG y liquidez se recalculan sobre las velas visibles. El RSI y el Squeeze comparten escala 0–100; el histograma está normalizado alrededor de 50 (±28).</div>
+    `;
+    tvBox.insertAdjacentElement('afterend', quant);
+
+    const mainEl = document.getElementById('tq-main-chart');
+    const oscEl = document.getElementById('tq-osc-chart');
+    const overlayCanvas = document.getElementById('tq-overlay');
+    const tacticalEl = document.getElementById('tq-tactical');
+    const statusEl = document.getElementById('tq-status');
+    const livePill = document.getElementById('tq-live-pill');
+    const symbolInput = document.getElementById('tq-symbol-input');
+    const modeStatus = document.getElementById('tq-mode-status');
+    const officialBtn = document.getElementById('tq-mode-official');
+    const quantBtn = document.getElementById('tq-mode-quant');
+
+    function setStatus(text, color) {
+        if (!statusEl) return;
+        statusEl.textContent = text;
+        statusEl.style.color = color || '#9ca3af';
+    }
+
+    function setLive(kind, text) {
+        if (!livePill) return;
+        livePill.className = 'tq-live ' + kind;
+        livePill.textContent = text;
+    }
+
+    function setModeStatus(text) {
+        if (modeStatus) modeStatus.textContent = text;
+    }
+
+    function viewVisible() {
+        return view.offsetParent !== null && view.clientWidth > 0;
+    }
+
+    // ------------------------------------------------------------------------
+    // Indicadores
+    // ------------------------------------------------------------------------
+    function computeSMA(values, period) {
+        const out = new Array(values.length).fill(null);
+        if (!Array.isArray(values) || values.length < period) return out;
+        let sum = 0;
+        for (let i = 0; i < values.length; i += 1) {
+            sum += values[i];
+            if (i >= period) sum -= values[i - period];
+            if (i >= period - 1) out[i] = sum / period;
+        }
+        return out;
+    }
+
+    function computeEMA(values, period) {
+        const out = new Array(values.length).fill(null);
+        if (!Array.isArray(values) || values.length < period) return out;
+        let sum = 0;
+        for (let i = 0; i < period; i += 1) sum += values[i];
+        out[period - 1] = sum / period;
+        const k = 2 / (period + 1);
+        for (let i = period; i < values.length; i += 1) {
+            out[i] = values[i] * k + out[i - 1] * (1 - k);
+        }
+        return out;
+    }
+
+    function computeATR(candles, period = 14) {
+        const n = candles.length;
+        const out = new Array(n).fill(null);
+        if (n < period + 1) return out;
+        const tr = new Array(n).fill(null);
+        for (let i = 1; i < n; i += 1) {
+            const prevClose = candles[i - 1].close;
+            tr[i] = Math.max(
+                candles[i].high - candles[i].low,
+                Math.abs(candles[i].high - prevClose),
+                Math.abs(candles[i].low - prevClose)
+            );
+        }
+        let sum = 0;
+        for (let i = 1; i <= period; i += 1) sum += tr[i];
+        out[period] = sum / period;
+        for (let i = period + 1; i < n; i += 1) {
+            out[i] = (out[i - 1] * (period - 1) + tr[i]) / period;
+        }
+        return out;
+    }
+
+    function computeRSI(values, period = 14) {
+        const out = new Array(values.length).fill(null);
+        if (values.length < period + 1) return out;
+        let gains = 0;
+        let losses = 0;
+        for (let i = 1; i <= period; i += 1) {
+            const diff = values[i] - values[i - 1];
+            if (diff >= 0) gains += diff;
+            else losses -= diff;
+        }
+        let avgGain = gains / period;
+        let avgLoss = losses / period;
+        const emit = (i) => {
+            if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
+            const rs = avgGain / avgLoss;
+            return clamp(100 - 100 / (1 + rs), 0, 100);
+        };
+        out[period] = emit(period);
+        for (let i = period + 1; i < values.length; i += 1) {
+            const diff = values[i] - values[i - 1];
+            const gain = diff > 0 ? diff : 0;
+            const loss = diff < 0 ? -diff : 0;
+            avgGain = (avgGain * (period - 1) + gain) / period;
+            avgLoss = (avgLoss * (period - 1) + loss) / period;
+            out[i] = emit(i);
+        }
+        return out;
+    }
+
+    function computeVWAP(candles, tf) {
+        const out = new Array(candles.length).fill(null);
+        let cumulativePV = 0;
+        let cumulativeVolume = 0;
+        let anchor = null;
+        for (let i = 0; i < candles.length; i += 1) {
+            const candle = candles[i];
+            const date = new Date(candle.time * 1000);
+            let key;
+            if (tf === '1d') {
+                key = `M${date.getUTCFullYear()}-${date.getUTCMonth()}`;
+            } else {
+                const day = date.getUTCDay();
+                const diff = (day + 6) % 7;
+                key = `W${Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() - diff)}`;
+            }
+            if (key !== anchor) {
+                anchor = key;
+                cumulativePV = 0;
+                cumulativeVolume = 0;
+            }
+            const hlc3 = (candle.high + candle.low + candle.close) / 3;
+            cumulativePV += hlc3 * candle.volume;
+            cumulativeVolume += candle.volume;
+            out[i] = cumulativeVolume > 0 ? cumulativePV / cumulativeVolume : hlc3;
+        }
+        return out;
+    }
+
+    function linregAt(values, end, period) {
+        if (end - period + 1 < 0) return null;
+        let sx = 0, sy = 0, sxx = 0, sxy = 0;
+        for (let k = 0; k < period; k += 1) {
+            const y = values[end - period + 1 + k];
+            if (!Number.isFinite(y)) return null;
+            const x = k;
+            sx += x;
+            sy += y;
+            sxx += x * x;
+            sxy += x * y;
+        }
+        const denominator = period * sxx - sx * sx;
+        if (!denominator) return null;
+        const slope = (period * sxy - sx * sy) / denominator;
+        const intercept = (sy - slope * sx) / period;
+        return intercept + slope * (period - 1);
+    }
+
+    function computeSqueeze(candles) {
+        const n = candles.length;
+        const result = { momentum: new Array(n).fill(null), squeezeOn: new Array(n).fill(false), bb: { upper: new Array(n).fill(null), lower: new Array(n).fill(null) }, kc: { upper: new Array(n).fill(null), lower: new Array(n).fill(null) } };
+        if (n < 40) return result;
+        const closes = candles.map((c) => c.close);
+        const highs = candles.map((c) => c.high);
+        const lows = candles.map((c) => c.low);
+        const sma20 = computeSMA(closes, 20);
+        const atr20 = computeATR(candles, 20);
+        const stdev20 = new Array(n).fill(null);
+        const hh20 = new Array(n).fill(null);
+        const ll20 = new Array(n).fill(null);
+        for (let i = 19; i < n; i += 1) {
+            let sum = 0;
+            let hh = -Infinity;
+            let ll = Infinity;
+            for (let j = i - 19; j <= i; j += 1) {
+                const diff = closes[j] - sma20[i];
+                sum += diff * diff;
+                if (highs[j] > hh) hh = highs[j];
+                if (lows[j] < ll) ll = lows[j];
+            }
+            stdev20[i] = Math.sqrt(sum / 20);
+            hh20[i] = hh;
+            ll20[i] = ll;
+        }
+        const value = new Array(n).fill(null);
+        for (let i = 19; i < n; i += 1) {
+            if (sma20[i] == null || stdev20[i] == null || atr20[i] == null) continue;
+            result.bb.upper[i] = sma20[i] + 2 * stdev20[i];
+            result.bb.lower[i] = sma20[i] - 2 * stdev20[i];
+            result.kc.upper[i] = sma20[i] + 1.5 * atr20[i];
+            result.kc.lower[i] = sma20[i] - 1.5 * atr20[i];
+            result.squeezeOn[i] = result.bb.lower[i] > result.kc.lower[i] && result.bb.upper[i] < result.kc.upper[i];
+            value[i] = closes[i] - (((hh20[i] + ll20[i]) / 2) + sma20[i]) / 2;
+        }
+        const raw = new Array(n).fill(null);
+        for (let i = 19; i < n; i += 1) {
+            const lin = linregAt(value, i, 20);
+            if (lin != null) raw[i] = lin;
+        }
+        for (let i = 0; i < n; i += 1) {
+            if (raw[i] == null) continue;
+            let maxAbs = 0;
+            for (let j = Math.max(0, i - 99); j <= i; j += 1) {
+                if (raw[j] != null) maxAbs = Math.max(maxAbs, Math.abs(raw[j]));
+            }
+            if (maxAbs > 0) result.momentum[i] = 50 + clamp((raw[i] / maxAbs) * 28, -28, 28);
+            else result.momentum[i] = 50;
+        }
+        return result;
+    }
+
+    function findRsiPivots(rsiValues, lbL = 5, lbR = 5) {
+        const lows = [];
+        const highs = [];
+        for (let i = lbL; i < rsiValues.length - lbR; i += 1) {
+            let valid = true;
+            for (let j = i - lbL; j <= i + lbR; j += 1) {
+                if (rsiValues[j] == null) { valid = false; break; }
+            }
+            if (!valid) continue;
+            let isLow = true;
+            let isHigh = true;
+            for (let j = i - lbL; j <= i + lbR; j += 1) {
+                if (rsiValues[j] < rsiValues[i]) isLow = false;
+                if (rsiValues[j] > rsiValues[i]) isHigh = false;
+            }
+            if (isLow) lows.push({ i, value: rsiValues[i] });
+            if (isHigh) highs.push({ i, value: rsiValues[i] });
+        }
+        return { lows, highs };
+    }
+
+    function computeDivergences(candles, rsiValues) {
+        const pivots = findRsiPivots(rsiValues, 5, 5);
+        const markers = [];
+        const add = (prev, curr, type) => {
+            const distance = curr.i - prev.i;
+            if (distance < 5 || distance > 60) return;
+            if (type === 'bull') {
+                if (candles[curr.i].low < candles[prev.i].low && curr.value > prev.value) {
+                    markers.push({
+                        time: candles[curr.i].time,
+                        position: 'belowBar',
+                        color: '#10b981',
+                        shape: 'arrowUp',
+                        text: 'ALC',
+                        size: 1
+                    });
+                }
+            } else if (candles[curr.i].high > candles[prev.i].high && curr.value < prev.value) {
+                markers.push({
+                    time: candles[curr.i].time,
+                    position: 'aboveBar',
+                    color: '#ef4444',
+                    shape: 'arrowDown',
+                    text: 'BAJ',
+                    size: 1
+                });
+            }
+        };
+        for (let i = 1; i < pivots.lows.length; i += 1) add(pivots.lows[i - 1], pivots.lows[i], 'bull');
+        for (let i = 1; i < pivots.highs.length; i += 1) add(pivots.highs[i - 1], pivots.highs[i], 'bear');
+        markers.sort((a, b) => a.time - b.time);
+        return markers.slice(-20);
+    }
+
+    function computeFVG(candles) {
+        const bull = [];
+        const bear = [];
+        const n = candles.length;
+        for (let i = 2; i < n; i += 1) {
+            if (candles[i].low > candles[i - 2].high) {
+                const top = candles[i].low;
+                const bottom = candles[i - 2].high;
+                let mitigated = false;
+                for (let j = i + 1; j < n; j += 1) {
+                    if (candles[j].low <= bottom) { mitigated = true; break; }
+                }
+                if (!mitigated && top > bottom) {
+                    bull.push({ time: candles[i - 2].time, top, bottom });
+                }
+            }
+            if (candles[i].high < candles[i - 2].low) {
+                const top = candles[i - 2].low;
+                const bottom = candles[i].high;
+                let mitigated = false;
+                for (let j = i + 1; j < n; j += 1) {
+                    if (candles[j].high >= top) { mitigated = true; break; }
+                }
+                if (!mitigated && top > bottom) {
+                    bear.push({ time: candles[i - 2].time, top, bottom });
+                }
+            }
+        }
+        return { bull: bull.slice(-15), bear: bear.slice(-15) };
+    }
+
+    function computeLiquidity(candles) {
+        const left = 10;
+        const right = 10;
+        const n = candles.length;
+        const highs = [];
+        const lows = [];
+        for (let i = left; i < n - right; i += 1) {
+            let isHigh = true;
+            let isLow = true;
+            for (let j = i - left; j <= i + right; j += 1) {
+                if (candles[j].high > candles[i].high) isHigh = false;
+                if (candles[j].low < candles[i].low) isLow = false;
+            }
+            if (isHigh) highs.push({ i, time: candles[i].time, price: candles[i].high, type: 'BSL' });
+            if (isLow) lows.push({ i, time: candles[i].time, price: candles[i].low, type: 'SSL' });
+        }
+        const findSweep = (level, isHigh) => {
+            for (let j = level.i + 1; j < n; j += 1) {
+                if (isHigh ? candles[j].high > level.price : candles[j].low < level.price) return j;
+            }
+            return -1;
+        };
+        const annotate = (levels, isHigh) => levels.map((level) => {
+            const sweep = findSweep(level, isHigh);
+            return { ...level, sweepTime: sweep >= 0 ? candles[sweep].time : null, active: sweep < 0 };
+        });
+        const highLevels = annotate(highs, true);
+        const lowLevels = annotate(lows, false);
+        const activeHigh = highLevels.filter((level) => level.active).slice(-10);
+        const activeLow = lowLevels.filter((level) => level.active).slice(-10);
+        const sweptHigh = highLevels.filter((level) => !level.active).slice(-5);
+        const sweptLow = lowLevels.filter((level) => !level.active).slice(-5);
+        return activeHigh.concat(activeLow, sweptHigh, sweptLow);
+    }
+
+    function lineData(candles, values) {
+        const out = [];
+        for (let i = 0; i < candles.length; i += 1) {
+            if (values[i] != null && Number.isFinite(values[i])) {
+                out.push({ time: candles[i].time, value: values[i] });
+            }
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------------
+    // Chart
+    // ------------------------------------------------------------------------
+    function buildCharts() {
+        if (state.chart) return;
+        const L = state.lib || window.LightweightCharts;
+        if (!L) return;
+        const mainWidth = Math.max(320, mainEl.clientWidth || 800);
+        const mainHeight = Math.max(280, mainEl.clientHeight || 470);
+        const oscWidth = Math.max(320, oscEl.clientWidth || 800);
+        const oscHeight = Math.max(120, oscEl.clientHeight || 190);
+
+        const common = {
+            layout: {
+                background: { type: L.ColorType.Solid, color: '#090d16' },
+                textColor: '#9ca3af',
+                fontSize: 11
+            },
+            grid: {
+                vertLines: { color: 'rgba(31,41,55,.55)' },
+                horzLines: { color: 'rgba(31,41,55,.55)' }
+            },
+            crosshair: { mode: L.CrosshairMode.Normal },
+            rightPriceScale: { borderColor: '#1f2937', scaleMargins: { top: 0.08, bottom: 0.08 } },
+            timeScale: { borderColor: '#1f2937', timeVisible: true, secondsVisible: false }
+        };
+
+        state.chart = L.createChart(mainEl, {
+            ...common,
+            width: mainWidth,
+            height: mainHeight,
+            timeScale: { ...common.timeScale, visible: false, rightOffset: 4 },
+            handleScroll: true,
+            handleScale: true
+        });
+
+        state.oscChart = L.createChart(oscEl, {
+            ...common,
+            width: oscWidth,
+            height: oscHeight,
+            timeScale: { ...common.timeScale, visible: true, rightOffset: 4 }
+        });
+
+        const candleSeries = state.chart.addCandlestickSeries({
+            upColor: '#10b981',
+            downColor: '#ef4444',
+            borderVisible: false,
+            wickUpColor: '#10b981',
+            wickDownColor: '#ef4444',
+            priceLineVisible: false,
+            lastValueVisible: true
+        });
+
+        const makeLine = (chart, color, width, title) => chart.addLineSeries({
+            color,
+            lineWidth: width,
+            title,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false
+        });
+
+        const ema20 = makeLine(state.chart, '#38bdf8', 2, 'EMA 20');
+        const ema50 = makeLine(state.chart, '#f59e0b', 2, 'EMA 50');
+        const ema200 = makeLine(state.chart, '#ef4444', 2, 'EMA 200');
+        const vwap = makeLine(state.chart, '#e879f9', 2, 'VWAP');
+
+        const rsi = state.oscChart.addLineSeries({
+            color: '#a855f7',
+            lineWidth: 2,
+            title: 'RSI 14',
+            priceLineVisible: false,
+            lastValueVisible: true,
+            crosshairMarkerVisible: false
+        });
+        const rsiSma = state.oscChart.addLineSeries({
+            color: '#facc15',
+            lineWidth: 1,
+            title: 'SMA 9 RSI',
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false
+        });
+        const squeeze = state.oscChart.addHistogramSeries({
+            base: 50,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            priceFormat: { type: 'price', precision: 1, minMove: 0.1 }
+        });
+        const squeezeBase = state.oscChart.addLineSeries({
+            color: 'rgba(0,0,0,0)',
+            lineWidth: 1,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false
+        });
+
+        state.series = { candleSeries, ema20, ema50, ema200, vwap, rsi, rsiSma, squeeze, squeezeBase };
+        state.rsiGuides = [];
+
+        // Sincronización bidireccional de zoom/desplazamiento.
+        const link = (from, to) => {
+            from.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+                if (!range || state.syncLock) return;
+                state.syncLock = true;
+                to.timeScale().setVisibleLogicalRange(range);
+                state.syncLock = false;
+                scheduleOverlayDraw();
+            });
+        };
+        link(state.chart, state.oscChart);
+        link(state.oscChart, state.chart);
+        state.chart.timeScale().subscribeVisibleLogicalRangeChange(() => scheduleOverlayDraw());
+
+        if (typeof ResizeObserver === 'function') {
+            state.resizeObserver = new ResizeObserver(() => {
+                const mw = mainEl.clientWidth;
+                const mh = mainEl.clientHeight;
+                const ow = oscEl.clientWidth;
+                const oh = oscEl.clientHeight;
+                if (mw > 0 && mh > 0) state.chart.applyOptions({ width: mw, height: mh });
+                if (ow > 0 && oh > 0) state.oscChart.applyOptions({ width: ow, height: oh });
+                resizeOverlay();
+                scheduleOverlayDraw();
+            });
+            state.resizeObserver.observe(mainEl);
+            state.resizeObserver.observe(oscEl);
+        }
+
+        resizeOverlay();
+        applyIndicatorVisibility();
+    }
+
+    function resizeOverlay() {
+        if (!overlayCanvas || !mainEl) return;
+        const width = mainEl.clientWidth;
+        const height = mainEl.clientHeight;
+        if (width <= 0 || height <= 0) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const targetW = Math.round(width * dpr);
+        const targetH = Math.round(height * dpr);
+        if (overlayCanvas.width !== targetW || overlayCanvas.height !== targetH) {
+            overlayCanvas.width = targetW;
+            overlayCanvas.height = targetH;
+        }
+        overlayCanvas.style.width = width + 'px';
+        overlayCanvas.style.height = height + 'px';
+    }
+
+    function scheduleOverlayDraw() {
+        if (state.overlayRaf) return;
+        state.overlayRaf = window.setTimeout(() => {
+            state.overlayRaf = null;
+            drawOverlay();
+        }, 40);
+    }
+
+    function drawOverlay() {
+        if (!overlayCanvas || !state.chart) return;
+        const width = mainEl.clientWidth;
+        const height = mainEl.clientHeight;
+        if (width <= 0 || height <= 0) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const ctx = overlayCanvas.getContext('2d');
+        if (!ctx) return;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, width, height);
+
+        const showFvg = state.indicators.fvg;
+        const showLiquidity = state.indicators.liquidity;
+        if (!showFvg && !showLiquidity) return;
+
+        const timeScale = state.chart.timeScale();
+        const paneWidth = typeof timeScale.width === 'function' ? timeScale.width() : width;
+        const rightEdge = clamp(paneWidth || width, 0, width);
+
+        if (showFvg) {
+            const drawBox = (box, fill, stroke) => {
+                const x1 = timeScale.timeToCoordinate(box.time);
+                const yTop = state.series.candleSeries.priceToCoordinate(box.top);
+                const yBottom = state.series.candleSeries.priceToCoordinate(box.bottom);
+                if (x1 == null || yTop == null || yBottom == null) return;
+                if (x1 > rightEdge) return;
+                const left = Math.max(0, Math.min(x1, rightEdge));
+                const boxWidth = rightEdge - left;
+                if (boxWidth <= 0) return;
+                const top = Math.min(yTop, yBottom);
+                const boxHeight = Math.abs(yBottom - yTop);
+                if (boxHeight <= 0) return;
+                ctx.fillStyle = fill;
+                ctx.fillRect(left, top, boxWidth, boxHeight);
+                ctx.strokeStyle = stroke;
+                ctx.lineWidth = 1;
+                ctx.strokeRect(left, top, boxWidth, boxHeight);
+            };
+            state.overlay.fvgBull.forEach((box) => drawBox(box, 'rgba(16,185,129,0.18)', 'rgba(16,185,129,0.32)'));
+            state.overlay.fvgBear.forEach((box) => drawBox(box, 'rgba(239,68,68,0.18)', 'rgba(239,68,68,0.32)'));
+        }
+
+        if (showLiquidity) {
+            const drawLevel = (level) => {
+                const x1 = timeScale.timeToCoordinate(level.time);
+                const y = state.series.candleSeries.priceToCoordinate(level.price);
+                if (x1 == null || y == null) return;
+                if (x1 > rightEdge) return;
+                let x2 = rightEdge;
+                if (!level.active && level.sweepTime != null) {
+                    const sweepX = timeScale.timeToCoordinate(level.sweepTime);
+                    if (sweepX != null) x2 = clamp(sweepX, 0, rightEdge);
+                }
+                if (x2 <= 0) return;
+                const left = Math.max(0, Math.min(x1, rightEdge));
+                if (x2 <= left) return;
+                ctx.strokeStyle = level.type === 'BSL' ? '#facc15' : '#38bdf8';
+                ctx.globalAlpha = level.active ? 0.8 : 0.2;
+                ctx.lineWidth = 1;
+                ctx.setLineDash([4, 4]);
+                ctx.beginPath();
+                ctx.moveTo(left, y);
+                ctx.lineTo(x2, y);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.globalAlpha = 1;
+            };
+            state.overlay.liquidity.forEach(drawLevel);
+        }
+    }
+
+    function clearRsiGuides() {
+        if (!state.series.rsi || !state.rsiGuides.length) return;
+        try {
+            state.rsiGuides.forEach((line) => state.series.rsi.removePriceLine(line));
+        } catch (error) { /* serie eliminada */ }
+        state.rsiGuides = [];
+    }
+
+    function addRsiGuides() {
+        if (!state.series.rsi || state.rsiGuides.length) return;
+        const L = state.lib || window.LightweightCharts;
+        if (!L) return;
+        const make = (price, color, title) => state.series.rsi.createPriceLine({
+            price,
+            color,
+            lineWidth: 1,
+            lineStyle: L.LineStyle.Dashed,
+            axisLabelVisible: true,
+            title
+        });
+        state.rsiGuides = [make(70, '#ef4444', '70'), make(50, '#6b7280', '50'), make(30, '#10b981', '30')];
+    }
+
+    function applyIndicatorVisibility() {
+        if (!state.series.candleSeries) return;
+        const vis = state.indicators;
+        const data = state.data || {};
+        state.series.ema20.setData(vis.emas ? (data.ema20 || []) : []);
+        state.series.ema50.setData(vis.emas ? (data.ema50 || []) : []);
+        state.series.ema200.setData(vis.emas ? (data.ema200 || []) : []);
+        state.series.vwap.setData(vis.vwap ? (data.vwap || []) : []);
+        state.series.rsi.setData(vis.rsi ? (data.rsi || []) : []);
+        state.series.rsiSma.setData(vis.rsi ? (data.rsiSma || []) : []);
+        state.series.squeeze.setData(vis.squeeze ? (data.squeeze || []) : []);
+        state.series.squeezeBase.setData(data.squeezeBase || []);
+
+        if (vis.rsi) {
+            addRsiGuides();
+            state.series.rsi.setMarkers(state.markers.rsi || []);
+        } else {
+            clearRsiGuides();
+            state.series.rsi.setMarkers([]);
+        }
+        state.series.squeezeBase.setMarkers(vis.squeeze ? (state.markers.squeeze || []) : []);
+        if (tacticalEl) tacticalEl.style.display = vis.atr ? 'block' : 'none';
+        scheduleOverlayDraw();
+    }
+
+    function applyAllData(preserveRange) {
+        if (!state.chart || !state.series.candleSeries) return;
+        const candles = state.candles;
+        if (!candles.length) {
+            state.series.candleSeries.setData([]);
+            state.data = null;
+            applyIndicatorVisibility();
+            return;
+        }
+        const closes = candles.map((c) => c.close);
+        const ema20 = computeEMA(closes, 20);
+        const ema50 = computeEMA(closes, 50);
+        const ema200 = computeEMA(closes, 200);
+        const vwap = computeVWAP(candles, state.tf);
+        const atr14 = computeATR(candles, 14);
+        const rsi14 = computeRSI(closes, 14);
+        const rsiSma9 = new Array(candles.length).fill(null);
+        for (let i = 8; i < candles.length; i += 1) {
+            let sum = 0;
+            let valid = true;
+            for (let j = i - 8; j <= i; j += 1) {
+                const value = rsi14[j];
+                if (value == null) { valid = false; break; }
+                sum += value;
+            }
+            if (valid) rsiSma9[i] = sum / 9;
+        }
+        const squeeze = computeSqueeze(candles);
+
+        const squeezeData = [];
+        const squeezeBaseData = [];
+        const squeezeMarkers = [];
+        for (let i = 0; i < candles.length; i += 1) {
+            squeezeBaseData.push({ time: candles[i].time, value: 50 });
+            if (squeeze.momentum[i] != null) {
+                let color;
+                if (squeeze.momentum[i] >= 50) {
+                    const rising = i === 0 || squeeze.momentum[i] >= squeeze.momentum[i - 1];
+                    color = rising ? '#22c55e' : '#166534';
+                } else {
+                    const falling = i === 0 || squeeze.momentum[i] < squeeze.momentum[i - 1];
+                    color = falling ? '#ef4444' : '#7f1d1d';
+                }
+                squeezeData.push({ time: candles[i].time, value: squeeze.momentum[i], color });
+                if (squeeze.squeezeOn[i]) {
+                    squeezeMarkers.push({ time: candles[i].time, position: 'inBar', color: '#f59e0b', shape: 'circle', size: 1 });
+                } else if (i > 0 && squeeze.squeezeOn[i - 1]) {
+                    squeezeMarkers.push({ time: candles[i].time, position: 'inBar', color: '#6b7280', shape: 'circle', size: 1 });
+                }
+            }
+        }
+
+        const divergenceMarkers = computeDivergences(candles, rsi14);
+        const fvg = computeFVG(candles);
+        const liquidity = computeLiquidity(candles);
+
+        state.data = {
+            ema20: lineData(candles, ema20),
+            ema50: lineData(candles, ema50),
+            ema200: lineData(candles, ema200),
+            vwap: lineData(candles, vwap),
+            rsi: lineData(candles, rsi14),
+            rsiSma: lineData(candles, rsiSma9),
+            squeeze: squeezeData,
+            squeezeBase: squeezeBaseData
+        };
+        state.markers = { rsi: divergenceMarkers, squeeze: squeezeMarkers };
+        state.overlay = { fvgBull: fvg.bull, fvgBear: fvg.bear, liquidity };
+        state.lastAtr = atr14.length ? atr14[atr14.length - 1] : null;
+        state.lastEma200 = ema200.length ? ema200[ema200.length - 1] : null;
+
+        const range = state.chart.timeScale().getVisibleLogicalRange();
+        const oldLength = state.lastLength || candles.length;
+
+        state.series.candleSeries.setData(candles.map((c) => ({
+            time: c.time,
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close
+        })));
+        applyIndicatorVisibility();
+
+        const newLength = candles.length;
+        if (preserveRange && range) {
+            const delta = newLength - oldLength;
+            const atRight = range.to >= oldLength - 2;
+            if (atRight && delta > 0) {
+                state.chart.timeScale().setVisibleLogicalRange({ from: range.from + delta, to: range.to + delta });
+            } else {
+                state.chart.timeScale().setVisibleLogicalRange(range);
+            }
+        } else {
+            const from = Math.max(0, newLength - 150);
+            state.chart.timeScale().setVisibleLogicalRange({ from, to: newLength + 4 });
+        }
+        state.lastLength = newLength;
+        renderTactical();
+        scheduleOverlayDraw();
+    }
+
+    function renderTactical() {
+        if (!tacticalEl) return;
+        if (!state.indicators.atr) {
+            tacticalEl.style.display = 'none';
+            return;
+        }
+        tacticalEl.style.display = 'block';
+        const last = state.candles.length ? state.candles[state.candles.length - 1] : null;
+        if (!last) {
+            tacticalEl.innerHTML = '<div class="tq-t-row"><span class="tq-t-label">Sin datos</span><span class="tq-t-value">—</span></div>';
+            return;
+        }
+        const ema200 = state.lastEma200;
+        const atr = state.lastAtr;
+        const trend = ema200 == null ? '—' : (last.close > ema200 ? 'ALCISTA' : (last.close < ema200 ? 'BAJISTA' : 'NEUTRAL'));
+        const trendClass = trend === 'ALCISTA' ? 'up' : (trend === 'BAJISTA' ? 'down' : '');
+        const slLong = atr == null ? null : last.close - 2 * atr;
+        const slShort = atr == null ? null : last.close + 2 * atr;
+        tacticalEl.innerHTML = `
+            <div class="tq-t-row"><span class="tq-t-label">Tendencia</span><span class="tq-t-value ${trendClass}">${trend} ${ema200 != null ? (trend === 'ALCISTA' ? '(&gt;EMA200)' : (trend === 'BAJISTA' ? '(&lt;EMA200)' : '')) : ''}</span></div>
+            <div class="tq-t-row"><span class="tq-t-label">ATR (14)</span><span class="tq-t-value">${esc(fmtPrice(atr))}</span></div>
+            <div class="tq-t-row"><span class="tq-t-label">SL Long (2×ATR)</span><span class="tq-t-value up">${esc(fmtPrice(slLong))}</span></div>
+            <div class="tq-t-row"><span class="tq-t-label">SL Short (2×ATR)</span><span class="tq-t-value down">${esc(fmtPrice(slShort))}</span></div>
+        `;
+    }
+
+    // ------------------------------------------------------------------------
+    // Datos y WebSocket
+    // ------------------------------------------------------------------------
+    function closeSocket() {
+        state.socketIntentional = true;
+        window.clearTimeout(state.socketTimer);
+        if (state.socket) {
+            try {
+                state.socket.onclose = null;
+                state.socket.onerror = null;
+                state.socket.close();
+            } catch (error) { /* ya cerrado */ }
+            state.socket = null;
+        }
+        setLive('paused', 'PAUSADO');
+    }
+
+    function connectSocket() {
+        closeSocket();
+        if (state.mode !== 'quant' || !state.running || !state.candles.length) return;
+        if (typeof WebSocket !== 'function') {
+            setLive('error', 'SIN WS');
+            return;
+        }
+        state.socketIntentional = false;
+        setLive('connecting', 'CONECTANDO');
+        const stream = `${state.symbol.toLowerCase()}@kline_${state.tf}`;
+        let socket;
+        try {
+            socket = new WebSocket(`wss://stream.binance.com:9443/ws/${stream}`);
+        } catch (error) {
+            setLive('error', 'SIN WS');
+            return;
+        }
+        state.socket = socket;
+
+        socket.onopen = () => {
+            if (state.socket !== socket) return;
+            state.socketRetries = 0;
+            setLive('live', 'LIVE');
+        };
+
+        socket.onmessage = (event) => {
+            let payload;
+            try { payload = JSON.parse(event.data); } catch (error) { return; }
+            const k = payload && payload.k;
+            if (!k) return;
+            const candle = {
+                time: Math.floor(Number(k.t) / 1000),
+                open: Number(k.o),
+                high: Number(k.h),
+                low: Number(k.l),
+                close: Number(k.c),
+                volume: Number(k.v)
+            };
+            if (![candle.open, candle.high, candle.low, candle.close].every(Number.isFinite)) return;
+            const last = state.candles[state.candles.length - 1];
+            if (last && candle.time === last.time) {
+                state.candles[state.candles.length - 1] = candle;
+            } else if (!last || candle.time > last.time) {
+                state.candles.push(candle);
+                if (state.candles.length > 500) state.candles.shift();
+            } else {
+                return;
+            }
+            state.lastUpdate = Date.now();
+            applyAllData(true);
+            setStatus(`✅ ${state.symbol} · ${state.tf.toUpperCase()} · 500 velas · última ${fmtTime(state.lastUpdate)}`, '#10b981');
+        };
+
+        socket.onerror = () => {
+            if (state.socket !== socket) return;
+            setLive('error', 'SIN WS');
+        };
+
+        socket.onclose = () => {
+            if (state.socket === socket) state.socket = null;
+            if (state.socketIntentional || state.mode !== 'quant' || !state.running) return;
+            state.socketRetries += 1;
+            if (state.socketRetries > 8) {
+                setLive('error', 'SIN WS');
+                return;
+            }
+            setLive('connecting', 'RECONECTANDO');
+            const delay = Math.min(1500 * Math.pow(1.6, state.socketRetries - 1), 15000);
+            state.socketTimer = window.setTimeout(() => connectSocket(), delay);
+        };
+    }
+
+    function parseKlines(data) {
+        if (!Array.isArray(data) || !data.length) return [];
+        return data.map((item) => ({
+            time: Math.floor(Number(item[0]) / 1000),
+            open: Number(item[1]),
+            high: Number(item[2]),
+            low: Number(item[3]),
+            close: Number(item[4]),
+            volume: Number(item[5])
+        })).filter((candle) => [candle.open, candle.high, candle.low, candle.close].every(Number.isFinite) && candle.time > 0);
+    }
+
+    async function loadData() {
+        if (state.mode !== 'quant' || !state.running) return;
+        const symbol = state.symbol;
+        const tf = state.tf;
+        const requestId = ++state.requestId;
+        state.loading = true;
+        closeSocket();
+        setStatus(`⏳ Cargando 500 velas de ${symbol} · ${tf.toUpperCase()}…`, '#f59e0b');
+        setLive('connecting', 'CARGANDO');
+
+        try {
+            const url = `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(tf)}&limit=500`;
+            const raw = await fetchJson(url, 22000, `q-${symbol}-${tf}-${Date.now()}`);
+            if (requestId !== state.requestId || state.mode !== 'quant' || !state.running) {
+                state.loading = false;
+                return;
+            }
+            const candles = parseKlines(raw);
+            if (candles.length < 10) throw new Error('Binance devolvió muy pocas velas');
+            state.candles = candles;
+            state.dataSymbol = symbol;
+            state.dataTf = tf;
+            state.lastDataAt = Date.now();
+            state.lastLength = candles.length;
+            state.loading = false;
+            buildCharts();
+            applyAllData(false);
+            connectSocket();
+            setStatus(`✅ ${symbol} · ${tf.toUpperCase()} · ${candles.length} velas · ${fmtTime(Date.now())}`, '#10b981');
+        } catch (error) {
+            if (requestId !== state.requestId || state.mode !== 'quant' || !state.running) {
+                state.loading = false;
+                return;
+            }
+            state.loading = false;
+            state.candles = [];
+            if (state.chart && state.series.candleSeries) {
+                state.series.candleSeries.setData([]);
+                state.data = null;
+                applyIndicatorVisibility();
+            }
+            setStatus(`⚠️ No se pudo cargar ${symbol} · ${tf.toUpperCase()}: ${error.message || 'error de red'}.`, '#ef4444');
+            setLive('error', 'SIN DATOS');
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Inicio / parada del modo Quant
+    // ------------------------------------------------------------------------
+    async function ensureQuantStarted() {
+        if (state.mode !== 'quant' || !viewVisible()) return;
+        if (state.starting) return;
+        if (state.running
+            && state.chart
+            && state.dataSymbol === state.symbol
+            && state.dataTf === state.tf
+            && state.socket
+            && (state.socket.readyState === WebSocket.OPEN || state.socket.readyState === WebSocket.CONNECTING)) {
+            return;
+        }
+        state.starting = true;
+        try {
+            if (!state.lib) {
+                setStatus('⏳ Cargando Lightweight Charts 4.2.1…', '#f59e0b');
+                state.lib = await ensureLightweightCharts();
+            }
+            state.running = true;
+            buildCharts();
+            const fresh = state.candles.length
+                && state.dataSymbol === state.symbol
+                && state.dataTf === state.tf
+                && (Date.now() - state.lastDataAt) < 60000;
+            if (!fresh) {
+                await loadData();
+            } else {
+                applyAllData(true);
+                connectSocket();
+                setStatus(`✅ ${state.symbol} · ${state.tf.toUpperCase()} · ${state.candles.length} velas`, '#10b981');
+            }
+        } catch (error) {
+            state.running = false;
+            setStatus(`⚠️ ${error.message || 'No se pudo iniciar el gráfico Quant Pro.'}`, '#ef4444');
+            setLive('error', 'ERROR');
+        } finally {
+            state.starting = false;
+        }
+    }
+
+    function stopQuant() {
+        state.running = false;
+        closeSocket();
+        setLive('paused', 'PAUSADO');
+    }
+
+    // ------------------------------------------------------------------------
+    // Modos
+    // ------------------------------------------------------------------------
+    function setMode(mode, skipPersist) {
+        state.mode = mode === 'official' ? 'official' : 'quant';
+        window.__tcsTvMode = state.mode;
+        officialBtn.classList.toggle('is-active', state.mode === 'official');
+        quantBtn.classList.toggle('is-active', state.mode === 'quant');
+        if (officialControls) officialControls.style.display = state.mode === 'official' ? 'flex' : 'none';
+        tvBox.style.display = state.mode === 'official' ? 'block' : 'none';
+        quant.style.display = state.mode === 'quant' ? 'block' : 'none';
+
+        if (state.mode === 'official') {
+            stopQuant();
+            setModeStatus('TradingView oficial · studies MAExp / VWAP / RSI');
+            if (!skipPersist) persistState();
+            if (viewVisible()) {
+                const tabTv = document.getElementById('tcs-tab-tv');
+                if (tabTv) {
+                    try { tabTv.click(); } catch (error) { /* sin widget */ }
+                }
+            }
+        } else {
+            setModeStatus('Quant Pro · 500 velas + WebSocket Binance');
+            if (!skipPersist) persistState();
+            ensureQuantStarted();
+        }
+    }
+
+    officialBtn.addEventListener('click', () => setMode('official'));
+    quantBtn.addEventListener('click', () => setMode('quant'));
+
+    // Al salir de la vista 1 del Studio (DEX/QUANT) cerramos el WebSocket;
+    // al volver a TV, reanudamos el modo Quant si está activo.
+    ['tcs-tab-dex', 'tcs-tab-quant'].forEach((id) => {
+        const button = document.getElementById(id);
+        if (button) button.addEventListener('click', () => window.setTimeout(stopQuant, 0));
+    });
+    const outerTvTab = document.getElementById('tcs-tab-tv');
+    if (outerTvTab) {
+        outerTvTab.addEventListener('click', () => window.setTimeout(() => {
+            if (state.mode === 'quant') ensureQuantStarted();
+        }, 0));
+    }
+
+    // ------------------------------------------------------------------------
+    // Controles
+    // ------------------------------------------------------------------------
+    function paintPairs() {
+        document.querySelectorAll('[data-tq-pair]').forEach((button) => {
+            button.classList.toggle('is-active', button.getAttribute('data-tq-pair') === state.symbol);
+        });
+    }
+
+    function paintTf() {
+        document.querySelectorAll('[data-tq-tf]').forEach((button) => {
+            button.classList.toggle('is-active', button.getAttribute('data-tq-tf') === state.tf);
+        });
+    }
+
+    function setSymbol(raw, force) {
+        const symbol = normalizeSymbol(raw);
+        if (!symbol) {
+            setStatus('⚠️ Escribe un par válido de Binance (ej. BTC, LINK o LINKUSDT).', '#ef4444');
+            return;
+        }
+        const changed = symbol !== state.symbol;
+        state.symbol = symbol;
+        if (symbolInput) symbolInput.value = symbol;
+        paintPairs();
+        persistState();
+        if (changed || force) {
+            if (state.running) loadData();
+            else if (state.mode === 'quant' && viewVisible()) ensureQuantStarted();
+        }
+    }
+
+    function setTf(tf) {
+        if (!TIMEFRAMES.includes(tf) || tf === state.tf) return;
+        state.tf = tf;
+        paintTf();
+        persistState();
+        if (state.running) loadData();
+        else if (state.mode === 'quant' && viewVisible()) ensureQuantStarted();
+    }
+
+    document.querySelectorAll('[data-tq-pair]').forEach((button) => {
+        button.addEventListener('click', () => setSymbol(button.getAttribute('data-tq-pair'), false));
+    });
+
+    document.querySelectorAll('[data-tq-tf]').forEach((button) => {
+        button.addEventListener('click', () => setTf(button.getAttribute('data-tq-tf')));
+    });
+
+    document.getElementById('tq-symbol-load').addEventListener('click', () => {
+        setSymbol(symbolInput ? symbolInput.value : state.symbol, false);
+    });
+
+    if (symbolInput) {
+        symbolInput.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                setSymbol(symbolInput.value, false);
+            }
+        });
+    }
+
+    const indicatorMap = {
+        emas: 'tq-ind-emas',
+        vwap: 'tq-ind-vwap',
+        fvg: 'tq-ind-fvg',
+        liquidity: 'tq-ind-liquidity',
+        atr: 'tq-ind-atr',
+        rsi: 'tq-ind-rsi',
+        squeeze: 'tq-ind-squeeze'
+    };
+    Object.keys(indicatorMap).forEach((key) => {
+        const checkbox = document.getElementById(indicatorMap[key]);
+        if (!checkbox) return;
+        checkbox.checked = !!state.indicators[key];
+        checkbox.addEventListener('change', () => {
+            state.indicators[key] = checkbox.checked;
+            persistIndicators();
+            if (state.chart) applyIndicatorVisibility();
+            renderTactical();
+            scheduleOverlayDraw();
+        });
+    });
+
+    // ------------------------------------------------------------------------
+    // Visibilidad del panel y resize
+    // ------------------------------------------------------------------------
+    if (typeof ResizeObserver === 'function') {
+        state.viewObserver = new ResizeObserver(() => {
+            if (viewVisible()) {
+                if (state.mode === 'quant') ensureQuantStarted();
+            } else {
+                stopQuant();
+            }
+        });
+        state.viewObserver.observe(view);
+    }
+
+    // ------------------------------------------------------------------------
+    // Arranque
+    // ------------------------------------------------------------------------
+    loadState();
+    Object.keys(indicatorMap).forEach((key) => {
+        const checkbox = document.getElementById(indicatorMap[key]);
+        if (checkbox) checkbox.checked = !!state.indicators[key];
+    });
+    if (symbolInput) symbolInput.value = state.symbol;
+    paintPairs();
+    paintTf();
+    setMode(state.mode, true);
 })();
