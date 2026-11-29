@@ -30594,3 +30594,36 @@
     setStatus('Cargando Bitcoin por defecto…', '#f59e0b');
     paintQuick();
 })();
+
+// ============================================================================
+// FIX RESPONSIVE · NAV MÓVIL COMPACTA
+// En móvil/tablet se ocultan los enlaces extra inyectados en la barra inferior
+// (Playbook, Reglas, Manual, DeFi...) porque ya están en el menú superior
+// izquierdo. Se reserva espacio inferior para el dock maestro y la nav.
+// No modifica la lógica ni el contenido de ningún panel.
+// ============================================================================
+(function initMobileNavCompactFix() {
+    'use strict';
+
+    const STYLE_ID = 'mobile-nav-compact-fix';
+    if (document.getElementById(STYLE_ID)) return;
+
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        @media (max-width: 1024px) {
+            /* La navegación móvil duplica el menú superior izquierdo: ocultarla. */
+            .mobile-nav {
+                display: none !important;
+            }
+            /* Espacio para el dock maestro fijo. */
+            .main-content {
+                padding-bottom: calc(150px + env(safe-area-inset-bottom, 0px)) !important;
+            }
+            .app-footer {
+                padding-bottom: calc(150px + env(safe-area-inset-bottom, 0px)) !important;
+            }
+        }
+    `;
+    document.head.appendChild(style);
+})();
