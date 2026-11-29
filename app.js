@@ -29521,3 +29521,44 @@
     paintTf();
     setMode(state.mode, true);
 })();
+
+// ============================================================================
+// PANEL 03 · ACCESO DIRECTO EXTERNO A EL GATO TRADING
+// Extensión mínima: añade un enlace en la cabecera del Panel 03.
+// No modifica elementos, estilos ni lógica existentes.
+// ============================================================================
+(function initPanel03ExternalLink() {
+    'use strict';
+
+    const LINK_ID = 'panel03-gato-link';
+    const STYLE_ID = 'panel03-gato-link-style';
+    if (document.getElementById(LINK_ID)) return;
+
+    const actions = document.querySelector('#panel-deep-dive header.section-heading .heading-actions')
+        || document.querySelector('#panel-deep-dive header.section-heading');
+
+    if (!actions) return;
+
+    if (!document.getElementById(STYLE_ID)) {
+        const style = document.createElement('style');
+        style.id = STYLE_ID;
+        style.textContent = `
+            #${LINK_ID} { transition: filter .15s ease, transform .15s ease; }
+            #${LINK_ID}:hover { filter: brightness(1.16); transform: translateY(-1px); }
+            #${LINK_ID}:focus-visible { outline: 2px solid rgba(245, 158, 11, .65); outline-offset: 2px; }
+        `;
+        document.head.appendChild(style);
+    }
+
+    const link = document.createElement('a');
+    link.id = LINK_ID;
+    link.href = 'https://elgatotrading.com/';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = '🐱 El Gato Trading ↗';
+    link.title = 'Abrir El Gato Trading en una pestaña nueva';
+    link.setAttribute('aria-label', 'Abrir El Gato Trading en una pestaña nueva');
+    link.style.cssText = 'background:#151924;color:#f59e0b;border:1px solid #f59e0b;padding:5px 10px;border-radius:6px;font-size:12px;font-weight:bold;text-decoration:none;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;line-height:1;white-space:nowrap;';
+
+    actions.appendChild(link);
+})();
