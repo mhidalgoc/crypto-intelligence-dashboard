@@ -22895,3 +22895,1148 @@
         storageKeys: { positions: POSITIONS_KEY, checklist: CHECKLIST_KEY }
     });
 })();
+
+// ============================================================================
+// RADAR 100X PRO · MODAL AUTO-INYECTABLE
+// Buscador de cualquier cripto con score de 4 parámetros (0-100%), calidad de
+// entrada y ranking de los mejores puntos de entrada con plan DCA.
+// No modifica módulos previos: solo añade modal, overlay, botón dock y estilos.
+// ============================================================================
+(function initRadar100xProModule() {
+    const MODAL_ID = 'radar100x-modal';
+    const OVERLAY_ID = 'radar100x-overlay';
+    const STYLE_ID = 'radar100x-style';
+    const LAST_KEY = 'crypto_radar100x_last_v1';
+
+    const state = {
+        busy: false,
+        seq: 0,
+        coin: null,
+        analysis: null,
+        suggestions: [],
+        suggestionsAt: 0,
+        lastQuery: '',
+        quick: ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'SUI', 'PEPE', 'ARB']
+    };
+
+    const FALLBACK = [
+        'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'AVAX', 'LINK', 'SUI',
+        'PEPE', 'ARB', 'OP', 'DOT', 'TON', 'NEAR', 'APT', 'SEI', 'INJ', 'TIA',
+        'WIF', 'BONK', 'JUP', 'TAO', 'ONDO', 'ENA', 'AERO', 'MKR', 'AAVE', 'UNI',
+        'LDO', 'CRV', 'GMX', 'DYDX', 'SNX', 'COMP', 'SUSHI', 'GRT', 'IMX', 'STX',
+        'ORDI', 'KAS', 'FTM', 'ALGO', 'VET', 'HBAR', 'ICP', 'FIL', 'ATOM', 'RUNE'
+    ];
+
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
+    }
+
+    function num(value) {
+        if (value === null || value === undefined || value === '') return null;
+        const n = Number(value);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function clamp(value, min, max) {
+        return Math.min(Math.max(value, min), max);
+    }
+
+    function fmtUsd(value) {
+        const n = num(value);
+        if (n == null) return 'N/D';
+        if (n === 0) return '$0';
+        const sign = n < 0 ? '-' : '';
+        const abs = Math.abs(n);
+        if (abs >= 1e12) return `${sign}$${(abs / 1e12).toFixed(2)}T`;
+        if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+        if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
+        if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
+        return `${sign}$${abs.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+    }
+
+    function fmtPrice(value) {
+        const n = num(value);
+        if (n == null) return 'N/D';
+        if (n >= 1000) return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+        if (n >= 1) return '$' + n.toLocaleString('en-US', { maximumFractionDigits: 4 });
+        if (n >= 0.01) return '$' + n.toFixed(5);
+        if (n >= 0.0001) return '$' + n.toFixed(6);
+        return '$' + n.toFixed(8);
+    }
+
+    function fmtPct(value, digits = 2) {
+        const n = num(value);
+        if (n == null) return 'N/A';
+        return `${n >= 0 ? '+' : ''}${n.toFixed(digits)}%`;
+    }
+
+    function pctColor(value) {
+        const n = num(value);
+        if (n == null) return '#9ca3af';
+        return n >= 0 ? '#10b981' : '#ef4444';
+    }
+
+    function scoreColor(score) {
+        if (score >= 75) return '#10b981';
+        if (score >= 55) return '#facc15';
+        return '#ef4444';
+    }
+
+    function qualityColor(score) {
+        if (score >= 70) return '#10b981';
+        if (score >= 45) return '#facc15';
+        return '#ef4444';
+    }
+
+    function uid(prefix) {
+        return prefix + '-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    }
+
+    // ------------------------------------------------------------------------
+    // Red
+    // ------------------------------------------------------------------------
+    function applyCoingeckoKey(url) {
+        if (typeof window.QuantCoingeckoKey === 'function' && String(url).includes('api.coingecko.com')) {
+            const key = window.QuantCoingeckoKey();
+            if (key) {
+                const sep = String(url).includes('?') ? '&' : '?';
+                return url + sep + 'x_cg_demo_api_key=' + encodeURIComponent(key);
+            }
+        }
+        return url;
+    }
+
+    async function rFetch(url, timeoutMs = 20000) {
+        url = applyCoingeckoKey(url);
+        const attempts = [];
+        const local = typeof window.QuantLocalProxy === 'function' ? window.QuantLocalProxy(url) : null;
+        if (local) attempts.push(local);
+        attempts.push(url);
+        attempts.push('https://api.allorigins.win/raw?url=' + encodeURIComponent(url));
+
+        if (window.QuantFetch && typeof window.QuantFetch.first === 'function') {
+            return window.QuantFetch.first(attempts, { timeout: timeoutMs, cacheKey: 'r100x ' + url });
+        }
+
+        let lastError = null;
+        for (const target of attempts) {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const response = await fetch(target, { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                return await response.json();
+            } catch (error) {
+                lastError = error;
+            } finally {
+                window.clearTimeout(timer);
+            }
+        }
+        throw lastError || new Error('Sin respuesta de la API');
+    }
+
+    function withTimeout(promise, ms) {
+        return new Promise((resolve, reject) => {
+            const timer = window.setTimeout(() => reject(new Error('Tiempo de espera agotado')), ms);
+            promise.then((value) => { window.clearTimeout(timer); resolve(value); },
+                         (error) => { window.clearTimeout(timer); reject(error); });
+        });
+    }
+
+    function normalizeQuery(query) {
+        return String(query || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/USDT$/, '');
+    }
+
+    async function fetchBinanceCoin(query) {
+        const raw = normalizeQuery(query);
+        if (!raw) throw new Error('Escribe un ticker válido');
+        const symbol = raw + 'USDT';
+        const [ticker, klines] = await Promise.all([
+            rFetch(`https://api.binance.com/api/v3/ticker/24hr?symbol=${encodeURIComponent(symbol)}`, 15000),
+            rFetch(`https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=1d&limit=90`, 20000)
+        ]);
+        const closes = (Array.isArray(klines) ? klines : []).map((k) => Number(k[4])).filter(Number.isFinite);
+        if (closes.length < 30) throw new Error('Binance no tiene historial suficiente para ' + symbol);
+        const last = closes[closes.length - 1];
+        const back = (n) => {
+            const i = closes.length - 1 - n;
+            return i >= 0 ? ((last / closes[i]) - 1) * 100 : null;
+        };
+        return {
+            id: 'binance:' + symbol,
+            binanceSymbol: symbol,
+            coingeckoId: null,
+            symbol: raw.toLowerCase(),
+            name: 'Binance Spot',
+            image: '',
+            current_price: Number(ticker.lastPrice) || last,
+            market_cap: 0,
+            total_volume: Number(ticker.quoteVolume) || 0,
+            price_change_percentage_24h_in_currency: Number(ticker.priceChangePercent),
+            price_change_percentage_7d_in_currency: back(7),
+            price_change_percentage_30d_in_currency: back(30),
+            sparkline_in_7d: { price: closes.slice(-14) },
+            history90: closes,
+            historyLabel: '90 días · Binance'
+        };
+    }
+
+    async function fetchCoinGeckoCoin(query) {
+        const search = await rFetch('https://api.coingecko.com/api/v3/search?query=' + encodeURIComponent(query), 20000);
+        const coins = search && Array.isArray(search.coins) ? search.coins : [];
+        if (!coins.length) throw new Error('CoinGecko no encontró "' + query + '"');
+        const q = String(query || '').trim().toLowerCase();
+        const exact = coins.filter((c) => String(c.symbol || '').toLowerCase() === q);
+        const pool = (exact.length ? exact : coins).slice().sort((a, b) => (a.market_cap_rank || 1e9) - (b.market_cap_rank || 1e9));
+        const pick = pool[0];
+        const marketUrl = `https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=${encodeURIComponent(pick.id)}&sparkline=true&price_change_percentage=24h,7d,30d`;
+        const data = await rFetch(marketUrl, 25000);
+        if (!Array.isArray(data) || !data.length) throw new Error('Sin datos de mercado para ' + pick.symbol);
+        const coin = data[0];
+        coin.coingeckoId = pick.id;
+        coin.id = pick.id;
+        coin.history90 = [];
+        coin.historyLabel = '90 días · CoinGecko';
+        try {
+            const hist = await rFetch(`https://api.coingecko.com/api/v3/coins/${encodeURIComponent(pick.id)}/market_chart?vs_currency=usd&days=90`, 30000);
+            const prices = hist && Array.isArray(hist.prices) ? hist.prices : [];
+            coin.history90 = prices.map((p) => Number(p[1])).filter(Number.isFinite);
+        } catch (error) {
+            coin.history90 = [];
+        }
+        return coin;
+    }
+
+    function mergeCoins(base, extra) {
+        if (!base) return extra;
+        if (!extra) return base;
+        const merged = { ...base };
+        const pick = (key) => {
+            const value = Number(extra[key]);
+            return Number.isFinite(value) && value !== 0 ? extra[key] : base[key];
+        };
+        merged.market_cap = pick('market_cap');
+        merged.total_volume = pick('total_volume');
+        merged.image = extra.image || base.image;
+        merged.name = extra.name || base.name;
+        merged.coingeckoId = extra.coingeckoId || base.coingeckoId;
+        merged.id = extra.id || base.id;
+        merged.price_change_percentage_24h_in_currency = pick('price_change_percentage_24h_in_currency');
+        merged.price_change_percentage_7d_in_currency = pick('price_change_percentage_7d_in_currency');
+        merged.price_change_percentage_30d_in_currency = pick('price_change_percentage_30d_in_currency');
+        if ((!base.history90 || base.history90.length < 30) && extra.history90 && extra.history90.length >= 30) {
+            merged.history90 = extra.history90;
+            merged.historyLabel = extra.historyLabel;
+        }
+        return merged;
+    }
+
+    function ensureHistory(coin) {
+        let history = Array.isArray(coin.history90) ? coin.history90.map(Number).filter(Number.isFinite) : [];
+        if (history.length >= 20) return history;
+        const spark = coin.sparkline_in_7d && Array.isArray(coin.sparkline_in_7d.price) ? coin.sparkline_in_7d.price : [];
+        history = spark.map(Number).filter(Number.isFinite);
+        if (history.length >= 20) coin.historyLabel = '7 días · CoinGecko';
+        return history;
+    }
+
+    // ------------------------------------------------------------------------
+    // Score 100X (mismo motor que la pestaña 3 del Playbook)
+    // ------------------------------------------------------------------------
+    const MET_ICON = { yes: '✅', partial: '⚠️', no: '❌' };
+    const MET_COLOR = { yes: '#10b981', partial: '#f59e0b', no: '#ef4444' };
+
+    function computeReadiness(coin) {
+        const sparkRaw = coin.sparkline_in_7d && Array.isArray(coin.sparkline_in_7d.price) ? coin.sparkline_in_7d.price : [];
+        const spark = sparkRaw.map(Number).filter(Number.isFinite);
+        const pct7d = num(coin.price_change_percentage_7d_in_currency);
+        const pct30d = num(coin.price_change_percentage_30d_in_currency);
+        const mcap = num(coin.market_cap) || 0;
+        const vol = num(coin.total_volume) || 0;
+
+        const parts = { acumulacion: 0, noExplotada: 0, testPump: 0, liquidez: 0 };
+        const checks = [];
+
+        let cv = null;
+        if (spark.length >= 8) {
+            const mean = spark.reduce((a, b) => a + b, 0) / spark.length;
+            const std = Math.sqrt(spark.reduce((a, b) => a + (b - mean) * (b - mean), 0) / spark.length);
+            cv = mean > 0 ? std / mean : 1;
+            parts.acumulacion = Math.round(clamp(((0.30 - cv) / 0.30) * 25, 0, 25));
+        }
+        checks.push({
+            key: 'acumulacion', label: 'Acumulación (consolidación)', pts: parts.acumulacion, max: 25,
+            met: parts.acumulacion >= 20 ? 'yes' : (parts.acumulacion >= 10 ? 'partial' : 'no'),
+            why: cv == null
+                ? 'Sin curva de 7 días suficiente para medir la consolidación.'
+                : `Volatilidad 7d (CV) ${(cv * 100).toFixed(1)}% → ${cv < 0.08 ? 'consolidación clara' : (cv < 0.2 ? 'rango moderado' : 'mucha volatilidad')}.`
+        });
+
+        const d7 = pct7d == null ? 999 : pct7d;
+        const d30 = pct30d == null ? 999 : pct30d;
+        if (d7 > 200 || d30 > 700) parts.noExplotada = 0;
+        else if (d7 > 100 || d30 > 300) parts.noExplotada = 10;
+        else if (d7 > 40 || d30 > 120) parts.noExplotada = 18;
+        else parts.noExplotada = 25;
+        checks.push({
+            key: 'noExplotada', label: 'No explotada aún', pts: parts.noExplotada, max: 25,
+            met: parts.noExplotada === 25 ? 'yes' : (parts.noExplotada > 0 ? 'partial' : 'no'),
+            why: `7d ${pct7d == null ? 'N/A' : fmtPct(pct7d)} · 30d ${pct30d == null ? 'N/A' : fmtPct(pct30d)} → ${parts.noExplotada === 25 ? 'aún no ha despegado' : (parts.noExplotada === 0 ? 'ya explotó' : 'fase intermedia')}.`
+        });
+
+        let tpMax = null, tpMedian = null, tpLast = null;
+        if (spark.length >= 8) {
+            const sorted = [...spark].sort((a, b) => a - b);
+            tpMedian = sorted[Math.floor(sorted.length / 2)];
+            tpMax = Math.max(...spark);
+            tpLast = spark[spark.length - 1];
+            if (tpMax > tpMedian * 1.20 && tpLast < tpMax) parts.testPump = 25;
+            else if (tpMax > tpMedian * 1.20) parts.testPump = 10;
+        }
+        checks.push({
+            key: 'testPump', label: 'Test Pump', pts: parts.testPump, max: 25,
+            met: parts.testPump === 25 ? 'yes' : (parts.testPump === 10 ? 'partial' : 'no'),
+            why: tpMax == null
+                ? 'Sin curva de 7 días suficiente para detectar el test pump.'
+                : `Pico ${fmtPrice(tpMax)} (${fmtPct(((tpMax / tpMedian) - 1) * 100)} vs mediana) y ${tpLast < tpMax ? 'ya retrajo al rango' : 'aún no retrae'}.`
+        });
+
+        if (mcap >= 100e6) parts.liquidez += 15;
+        else if (mcap >= 20e6) parts.liquidez += 10;
+        else if (mcap >= 5e6) parts.liquidez += 5;
+        if (vol >= 1e6) parts.liquidez += 10;
+        else if (vol >= 2e5) parts.liquidez += 5;
+        checks.push({
+            key: 'liquidez', label: 'Liquidez', pts: parts.liquidez, max: 25,
+            met: parts.liquidez >= 20 ? 'yes' : (parts.liquidez >= 10 ? 'partial' : 'no'),
+            why: `${mcap > 0 ? `Market Cap ${fmtUsd(mcap)}` : 'Market Cap no disponible'} + Vol. 24h ${fmtUsd(vol)}.`
+        });
+
+        const score = parts.acumulacion + parts.noExplotada + parts.testPump + parts.liquidez;
+        return { score, parts, spark, checks };
+    }
+
+    // ------------------------------------------------------------------------
+    // Plan de entrada
+    // ------------------------------------------------------------------------
+    function percentile(sorted, p) {
+        if (!sorted.length) return 0;
+        const idx = (sorted.length - 1) * p;
+        const lo = Math.floor(idx), hi = Math.ceil(idx);
+        if (lo === hi) return sorted[lo];
+        return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+    }
+
+    function buildPlan(coin, history) {
+        const vals = history.map(Number).filter(Number.isFinite);
+        if (vals.length < 20) return null;
+        const sorted = [...vals].sort((a, b) => a - b);
+        const lo = percentile(sorted, 0.05);
+        const hi = percentile(sorted, 0.95);
+        const max = Math.max(...vals);
+        const current = num(coin.current_price) || vals[vals.length - 1];
+        const span = Math.max(hi - lo, 1e-12);
+        const drawdown = max > 0 ? ((max - current) / max) * 100 : 0;
+        const rangeInvalidation = lo * 0.97;
+        const rangeTarget1 = Math.max(hi, current * 1.03);
+        const rangeTarget2 = Math.max(max, rangeTarget1 * 1.02);
+        const historyLabel = coin.historyLabel || '90 días';
+
+        const defs = [
+            { ratio: 0.382, label: '38.2%', tag: 'Entrada temprana', weight: 15 },
+            { ratio: 0.5, label: '50.0%', tag: 'Equilibrio', weight: 20 },
+            { ratio: 0.618, label: '61.8%', tag: 'Golden Pocket', weight: 30 },
+            { ratio: 0.786, label: '78.6%', tag: 'Máxima acumulación', weight: 25 },
+            { ratio: null, label: 'Soporte', tag: 'Última defensa del rango', weight: 10 }
+        ];
+
+        const zones = defs.map((d) => {
+            const price = d.ratio == null ? lo : hi - span * d.ratio;
+            const dist = ((price / current) - 1) * 100;
+            const buyable = price <= current * 1.005;
+            const risk = price - rangeInvalidation;
+            const rr = risk > 0 ? (rangeTarget1 - price) / risk : null;
+            return { ...d, price, dist, buyable, rr };
+        });
+
+        let mode = 'range';
+        if (current < lo) mode = 'broken';
+        else if (current > hi) mode = 'extended';
+
+        let ranked = [];
+        let plan = [];
+        let table = [];
+        let quality = 0;
+        let invalidation = rangeInvalidation;
+        let target1 = rangeTarget1;
+        let target2 = rangeTarget2;
+        let trigger = null;
+
+        if (mode === 'range') {
+            ranked = zones.filter((z) => z.buyable).map((z) => {
+                const proximity = clamp(100 - Math.abs(z.dist) * 3, 0, 100);
+                const rrScore = clamp((z.rr || 0) * 25, 0, 100);
+                const weightScore = clamp(z.weight * 4, 0, 100);
+                const composite = proximity * 0.4 + rrScore * 0.35 + weightScore * 0.25;
+                return { ...z, composite, proximity, rrScore, weightScore };
+            }).sort((a, b) => b.composite - a.composite);
+
+            if (ranked.length === 1) {
+                const only = ranked[0];
+                only.weight = 50;
+                const nowEntry = {
+                    ratio: null, label: 'Precio actual', tag: 'Entrada inmediata · zona baja del rango', weight: 50,
+                    price: current, dist: 0, buyable: true,
+                    rr: (rangeTarget1 - current) / Math.max(current - rangeInvalidation, 1e-12),
+                    composite: only.composite, proximity: 100, rrScore: 0, weightScore: 50
+                };
+                nowEntry.rrScore = clamp((nowEntry.rr || 0) * 25, 0, 100);
+                ranked.push(nowEntry);
+            }
+
+            const top = ranked.slice(0, 3);
+            const totalW = top.reduce((sum, z) => sum + z.weight, 0) || 1;
+            top.forEach((z) => plan.push({ ...z, dca: Math.round((z.weight / totalW) * 100) }));
+            const sum = plan.reduce((acc, z) => acc + z.dca, 0);
+            if (plan.length && sum !== 100) plan[0].dca += 100 - sum;
+
+            table = zones.map((z) => {
+                const match = plan.find((p) => p.label === z.label);
+                return {
+                    ...z,
+                    dca: match ? match.dca : null,
+                    state: z.buyable ? (z.dist >= -1.5 ? '✅ En zona' : `Comprar ${Math.abs(z.dist).toFixed(1)}% abajo`) : 'Aún arriba',
+                    color: z.buyable ? (z.dist >= -1.5 ? '#10b981' : '#60a5fa') : '#f59e0b'
+                };
+            });
+            const nowPlan = plan.find((p) => p.label === 'Precio actual');
+            if (nowPlan) table.unshift({ ...nowPlan, state: '✅ En zona', color: '#10b981' });
+
+            if (ranked[0]) {
+                const best = ranked[0];
+                const structure = 30;
+                const ddScore = drawdown >= 10 && drawdown <= 40 ? 25 : (drawdown <= 60 ? 15 : 5);
+                const rrScore = clamp((best.rr || 0) * 15, 0, 30);
+                const prox = clamp(15 - Math.abs(best.dist) * 0.5, 0, 15);
+                quality = Math.round(clamp(structure + ddScore + rrScore + prox, 0, 100));
+            }
+        } else if (mode === 'broken') {
+            const brokenTarget = Math.min(rangeTarget1, lo + span * 0.382);
+            const risk1 = Math.max(lo - rangeInvalidation, 1e-12);
+            const risk2 = Math.max(lo * 1.03 - rangeInvalidation, 1e-12);
+            const retest = {
+                ratio: null, label: 'Retest', tag: 'Compra tras reconquista', weight: 50,
+                price: lo, dist: ((lo / current) - 1) * 100, buyable: false,
+                rr: (brokenTarget - lo) / risk1, dca: 50,
+                state: 'Entrada 1 tras reconquista', color: '#60a5fa'
+            };
+            const confirm = {
+                ratio: null, label: 'Confirmación', tag: 'Cierre sobre el retest', weight: 50,
+                price: lo * 1.03, dist: ((lo * 1.03 / current) - 1) * 100, buyable: false,
+                rr: (brokenTarget - lo * 1.03) / risk2, dca: 50,
+                state: 'Entrada 2 tras confirmar', color: '#60a5fa'
+            };
+            const triggerRow = {
+                ratio: null, label: 'Reconquista', tag: 'Cierre diario sobre el soporte', weight: 0,
+                price: lo, dist: ((lo / current) - 1) * 100, buyable: false,
+                rr: null, dca: null, state: 'Trigger · no comprar antes', color: '#f59e0b'
+            };
+            ranked = [retest, confirm];
+            plan = [retest, confirm];
+            table = [
+                triggerRow,
+                retest,
+                confirm,
+                ...zones.slice(0, 4).map((z) => ({
+                    ...z, dca: null, state: 'Resistencia / objetivo', color: '#9ca3af'
+                }))
+            ];
+            quality = 0;
+            trigger = lo;
+            target1 = brokenTarget;
+            target2 = hi;
+            invalidation = rangeInvalidation;
+        } else {
+            const breakoutInvalidation = hi * 0.97;
+            const measured = hi + span;
+            const retest = {
+                ratio: null, label: 'Retest techo', tag: 'Primera entrada tras ruptura', weight: 50,
+                price: hi, dist: ((hi / current) - 1) * 100, buyable: false,
+                rr: (measured - hi) / Math.max(hi - breakoutInvalidation, 1e-12), dca: 50,
+                state: 'Entrada 1 tras retest', color: '#60a5fa'
+            };
+            const fib382 = {
+                ...zones[0], weight: 30, dca: 30,
+                state: 'Entrada 2 si el retest falla', color: '#60a5fa',
+                rr: (measured - zones[0].price) / Math.max(zones[0].price - breakoutInvalidation, 1e-12)
+            };
+            const fib50 = {
+                ...zones[1], weight: 20, dca: 20,
+                state: 'Entrada 3 · pullback profundo', color: '#60a5fa',
+                rr: (measured - zones[1].price) / Math.max(zones[1].price - breakoutInvalidation, 1e-12)
+            };
+            ranked = [retest, fib382, fib50];
+            plan = [retest, fib382, fib50];
+            table = [
+                retest,
+                fib382,
+                fib50,
+                ...zones.slice(2).map((z) => ({ ...z, dca: null, state: 'Soporte profundo', color: '#9ca3af' }))
+            ];
+            quality = 15;
+            trigger = hi;
+            target1 = measured;
+            target2 = hi + span * 1.618;
+            invalidation = breakoutInvalidation;
+        }
+
+        return {
+            vals, lo, hi, max, current, drawdown, invalidation, target1, target2,
+            zones, ranked, best: ranked[0] || null, quality, mode, plan, table, trigger, historyLabel
+        };
+    }
+
+    // ------------------------------------------------------------------------
+    // Modal y estilos
+    // ------------------------------------------------------------------------
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        #${MODAL_ID} { scrollbar-width: thin; }
+        #${MODAL_ID}::-webkit-scrollbar { width: 8px; }
+        #${MODAL_ID}::-webkit-scrollbar-thumb { background:#374151; border-radius:99px; }
+        .r100x-search { display:flex; gap:7px; flex-wrap:wrap; align-items:center; background:#151924; border:1px solid #f59e0b; border-radius:8px; padding:9px; margin-bottom:8px; }
+        .r100x-input { flex:1; min-width:180px; background:#0b0e14; border:1px solid #374151; color:#fff; padding:8px 10px; border-radius:6px; font-size:12px; }
+        .r100x-input:focus { outline:none; border-color:#facc15; }
+        .r100x-btn { background:#1f2937; color:#d1d5db; border:1px solid #374151; border-radius:6px; padding:8px 12px; font-size:11px; font-weight:700; cursor:pointer; }
+        .r100x-btn:hover { filter:brightness(1.15); border-color:#60a5fa; }
+        .r100x-btn.primary { background:#facc15; color:#000; border-color:#facc15; }
+        .r100x-btn.primary:hover { filter:brightness(1.08); }
+        .r100x-btn:disabled { opacity:.55; cursor:wait; }
+        .r100x-quick { display:flex; gap:5px; flex-wrap:wrap; margin-bottom:8px; }
+        .r100x-chip { background:#0b0e14; color:#d1d5db; border:1px solid #374151; border-radius:99px; padding:4px 9px; font-size:10px; font-weight:700; cursor:pointer; }
+        .r100x-chip:hover { border-color:#facc15; color:#facc15; }
+        .r100x-status { font-size:10px; color:#9ca3af; margin-bottom:9px; line-height:1.45; }
+        .r100x-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; background:#111827; border:1px solid #facc15; border-radius:9px; padding:12px; margin-bottom:10px; }
+        .r100x-coin { display:flex; align-items:center; gap:9px; min-width:0; }
+        .r100x-coin img { width:32px; height:32px; border-radius:50%; }
+        .r100x-coin-name { font-size:15px; font-weight:800; color:#fff; }
+        .r100x-coin-sub { font-size:10px; color:#9ca3af; }
+        .r100x-scorebox { text-align:right; }
+        .r100x-score-label { font-size:9px; color:#9ca3af; text-transform:uppercase; letter-spacing:.06em; }
+        .r100x-score-value { font-size:28px; font-weight:900; line-height:1.05; }
+        .r100x-score-level { font-size:10px; font-weight:800; }
+        .r100x-quality { margin-top:6px; }
+        .r100x-quality-bar { height:6px; background:#1f2937; border-radius:4px; overflow:hidden; margin-top:2px; }
+        .r100x-chips { display:flex; gap:5px; flex-wrap:wrap; margin-bottom:10px; }
+        .r100x-chipmetric { display:inline-block; font-size:10px; background:#0b0e14; border:1px solid #1f2937; border-radius:5px; padding:2px 7px; }
+        .r100x-chipmetric span { color:#6b7280; }
+        .r100x-grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:10px; }
+        .r100x-card { background:#111827; border:1px solid #1f2937; border-radius:9px; padding:12px; }
+        .r100x-card h4 { margin:0 0 8px; font-size:11px; color:#facc15; }
+        .r100x-factor { padding:7px 0; border-bottom:1px solid #1f2937; }
+        .r100x-factor:last-child { border-bottom:none; }
+        .r100x-factor-head { display:flex; justify-content:space-between; gap:8px; font-size:11px; color:#fff; }
+        .r100x-factor-head strong { white-space:nowrap; }
+        .r100x-bar { height:6px; background:#1f2937; border-radius:4px; overflow:hidden; margin:4px 0; }
+        .r100x-why { font-size:9.5px; color:#9ca3af; line-height:1.45; }
+        .r100x-callout { font-size:10.5px; line-height:1.5; border-radius:7px; padding:8px 10px; margin-bottom:8px; }
+        .r100x-entry { border:1px solid #1f2937; border-radius:8px; padding:8px 10px; margin-bottom:7px; background:#0b0e14; }
+        .r100x-entry.top { border-color:#facc15; background:rgba(250,204,21,0.06); }
+        .r100x-entry-head { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+        .r100x-entry-rank { font-size:11px; font-weight:800; color:#facc15; }
+        .r100x-entry-price { font-size:15px; font-weight:800; color:#fff; }
+        .r100x-entry-meta { display:flex; gap:8px; flex-wrap:wrap; font-size:9.5px; color:#9ca3af; margin-top:3px; }
+        .r100x-table { width:100%; border-collapse:collapse; font-size:10px; text-align:left; }
+        .r100x-table th { color:#6b7280; padding:5px; border-bottom:1px solid #1f2937; font-weight:700; }
+        .r100x-table td { padding:5px; border-bottom:1px solid #111827; }
+        .r100x-table tr:hover td { background:#0b0e14; }
+        .r100x-chart { margin-top:8px; }
+        .r100x-plan { font-size:10.5px; color:#d1d5db; line-height:1.6; }
+        .r100x-plan strong { color:#fff; }
+        .r100x-links { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+        .r100x-link { font-size:9.5px; font-weight:700; color:#d1d5db; border:1px solid #374151; background:#151924; border-radius:5px; padding:4px 8px; text-decoration:none; }
+        .r100x-link:hover { border-color:#60a5fa; filter:brightness(1.2); }
+        .r100x-empty { font-size:11px; color:#9ca3af; padding:18px; text-align:center; }
+        @media (max-width: 820px) {
+            .r100x-grid { grid-template-columns:1fr; }
+            .r100x-scorebox { text-align:left; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    const overlay = document.createElement('div');
+    overlay.id = OVERLAY_ID;
+    overlay.style.cssText = 'display:none;position:fixed;inset:0;background:rgba(0,0,0,0.76);z-index:999996;backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);';
+
+    const modal = document.createElement('div');
+    modal.id = MODAL_ID;
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-labelledby', 'r100x-title');
+    modal.style.cssText = 'display:none;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:999997;background:#0b0e14;border:2px solid #facc15;border-radius:12px;width:96%;max-width:1180px;color:#f3f4f6;font-family:sans-serif;box-shadow:0 25px 65px rgba(0,0,0,0.95);padding:18px;max-height:93vh;overflow-y:auto;';
+
+    modal.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;border-bottom:1px solid #1f2937;padding-bottom:12px;margin-bottom:12px;flex-wrap:wrap;">
+            <div>
+                <h3 id="r100x-title" style="margin:0;color:#facc15;font-size:17px;">🎯 Radar 100X Pro · Cualquier cripto</h3>
+                <span style="font-size:11px;color:#9ca3af;">Elige un activo, revisa sus 4 parámetros de explosión y obtén los mejores puntos de entrada con plan DCA.</span>
+            </div>
+            <button id="r100x-close" type="button" class="r100x-btn">✕ Cerrar</button>
+        </div>
+
+        <div class="r100x-search">
+            <input id="r100x-input" class="r100x-input" type="text" list="r100x-suggestions" placeholder="BTC, ETH, PEPE, ARB… escribe ticker o nombre" autocomplete="off" />
+            <datalist id="r100x-suggestions"></datalist>
+            <button id="r100x-analyze" type="button" class="r100x-btn primary">🔎 Analizar</button>
+            <button id="r100x-refresh" type="button" class="r100x-btn" title="Repetir el último análisis">🔄 Repetir</button>
+        </div>
+        <div id="r100x-quick" class="r100x-quick"></div>
+        <div id="r100x-status" class="r100x-status">Escribe un activo y pulsa Analizar. También puedes usar los accesos rápidos.</div>
+        <div id="r100x-result"><div class="r100x-empty">Sin análisis todavía.</div></div>
+    `;
+
+    document.body.appendChild(overlay);
+    document.body.appendChild(modal);
+
+    function setStatus(text, color) {
+        const el = document.getElementById('r100x-status');
+        if (!el) return;
+        el.innerHTML = text;
+        el.style.color = color || '#9ca3af';
+    }
+
+    function renderQuick() {
+        const box = document.getElementById('r100x-quick');
+        if (!box) return;
+        box.innerHTML = state.quick.map((symbol) => `<button type="button" class="r100x-chip" data-r100x-quick="${esc(symbol)}">${esc(symbol)}</button>`).join('');
+    }
+
+    function renderSuggestions() {
+        const list = document.getElementById('r100x-suggestions');
+        if (!list) return;
+        const items = state.suggestions.length
+            ? state.suggestions
+            : FALLBACK.map((symbol) => ({ symbol, name: '' }));
+        list.innerHTML = items.map((item) => `<option value="${esc(item.symbol)}">${esc(item.name || '')}</option>`).join('');
+    }
+
+    async function loadSuggestions(force) {
+        if (!force && state.suggestions.length && (Date.now() - state.suggestionsAt) < 600000) return;
+        try {
+            const url = 'https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=100&page=1&sparkline=false';
+            const data = await rFetch(url, 20000);
+            if (Array.isArray(data) && data.length) {
+                state.suggestions = data.map((c) => ({
+                    symbol: String(c.symbol || '').toUpperCase(),
+                    name: c.name || ''
+                })).filter((c) => c.symbol);
+                state.suggestionsAt = Date.now();
+                renderSuggestions();
+            }
+        } catch (error) {
+            renderSuggestions();
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Render del análisis
+    // ------------------------------------------------------------------------
+    function factorHtml(check) {
+        const pct = Math.round((check.pts / check.max) * 100);
+        const color = MET_COLOR[check.met];
+        return `<div class="r100x-factor">
+            <div class="r100x-factor-head">
+                <span>${MET_ICON[check.met]} ${esc(check.label)}</span>
+                <strong style="color:${color};">${check.pts}/${check.max} · ${pct}%</strong>
+            </div>
+            <div class="r100x-bar"><div style="height:100%;width:${pct}%;background:${color};"></div></div>
+            <div class="r100x-why">${esc(check.why)}</div>
+        </div>`;
+    }
+
+    function metricChip(label, value, color) {
+        return `<span class="r100x-chipmetric"><span>${esc(label)}</span> <strong style="color:${color || '#e5e7eb'};">${value}</strong></span>`;
+    }
+
+    function entryCard(z, rank, mode) {
+        const medal = rank === 1 ? '🥇' : (rank === 2 ? '🥈' : '🥉');
+        let stateText;
+        let stateColor;
+        if (mode === 'broken') {
+            stateText = rank === 1 ? 'Entrada 1 tras reconquista' : 'Entrada 2 tras confirmar';
+            stateColor = '#f59e0b';
+        } else if (mode === 'extended') {
+            stateText = rank === 1 ? 'Entrada 1 tras retest' : 'Entrada adicional';
+            stateColor = '#f59e0b';
+        } else {
+            stateText = z.dist >= -1.5 ? '✅ Precio en zona' : `Orden límite ${Math.abs(z.dist).toFixed(1)}% abajo`;
+            stateColor = z.dist >= -1.5 ? '#10b981' : '#60a5fa';
+        }
+        return `<div class="r100x-entry${rank === 1 ? ' top' : ''}">
+            <div class="r100x-entry-head">
+                <div>
+                    <div class="r100x-entry-rank">${medal} #${rank} · ${esc(z.label)} <span style="color:#9ca3af;font-weight:400;">${esc(z.tag)}</span></div>
+                    <div class="r100x-entry-price">${fmtPrice(z.price)}</div>
+                </div>
+                <div style="text-align:right;">
+                    <div style="font-size:12px;font-weight:800;color:#facc15;">DCA ${z.dca}%${mode === 'range' ? '' : ' tras confirmar'}</div>
+                    <div style="font-size:9.5px;color:${stateColor};">${stateText}</div>
+                </div>
+            </div>
+            <div class="r100x-entry-meta">
+                <span>Desde actual: <strong style="color:${z.dist >= 0 ? '#f59e0b' : '#60a5fa'};">${z.dist >= 0 ? '+' : ''}${z.dist.toFixed(1)}%</strong></span>
+                <span>R:R vs objetivo: <strong style="color:#e5e7eb;">${z.rr && z.rr > 0 ? z.rr.toFixed(2) + 'x' : '—'}</strong></span>
+                <span>${z.composite == null ? 'Peso del plan: <strong style="color:#e5e7eb;">' + z.weight + '%</strong>' : 'Calidad zona: <strong style="color:#e5e7eb;">' + Math.round(z.composite) + '/100</strong>'}</span>
+            </div>
+        </div>`;
+    }
+
+    function chartHtml(plan) {
+        const vals = plan.vals;
+        if (!Array.isArray(vals) || vals.length < 2) return '';
+        const W = 760, H = 230, padX = 12, padY = 18;
+        const step = Math.max(1, Math.floor(vals.length / 220));
+        const down = [];
+        for (let i = 0; i < vals.length; i += step) down.push(vals[i]);
+        if (down[down.length - 1] !== vals[vals.length - 1]) down.push(vals[vals.length - 1]);
+        const min = Math.min(...down), maxV = Math.max(...down);
+        const range = (maxV - min) || 1;
+        const x = (i) => padX + (i / (down.length - 1)) * (W - padX * 2);
+        const y = (v) => padY + (1 - (v - min) / range) * (H - padY * 2);
+        const pts = down.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+        const yLo = y(plan.lo), yHi = y(plan.hi);
+        const bandTop = Math.min(yLo, yHi);
+        const bandH = Math.abs(yHi - yLo);
+        const yCur = y(plan.current);
+        const lines = (plan.ranked || []).filter((z) => z.label !== 'Precio actual').slice(0, 3).map((z, i) => {
+            const yy = y(z.price);
+            const colors = ['#facc15', '#60a5fa', '#a78bfa'];
+            return `<line x1="${padX}" y1="${yy}" x2="${W - padX}" y2="${yy}" stroke="${colors[i]}" stroke-width="1" stroke-dasharray="5 4" opacity="0.9"/>
+                <text x="${W - padX - 3}" y="${yy - 3}" fill="${colors[i]}" font-size="9" text-anchor="end">${esc(z.label)} ${fmtPrice(z.price)}</text>`;
+        }).join('');
+        return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="width:100%;height:230px;background:#090d16;border-radius:8px;display:block;">
+            <rect x="${padX}" y="${bandTop}" width="${W - padX * 2}" height="${Math.max(bandH, 1)}" fill="#3b82f6" opacity="0.12"/>
+            <line x1="${padX}" y1="${yLo}" x2="${W - padX}" y2="${yLo}" stroke="#3b82f6" stroke-dasharray="4 3" stroke-width="1"/>
+            <line x1="${padX}" y1="${yHi}" x2="${W - padX}" y2="${yHi}" stroke="#3b82f6" stroke-dasharray="4 3" stroke-width="1"/>
+            <polyline points="${pts}" fill="none" stroke="#f43f5e" stroke-width="1.8"/>
+            <line x1="${padX}" y1="${yCur}" x2="${W - padX}" y2="${yCur}" stroke="#10b981" stroke-width="1.2" stroke-dasharray="3 3"/>
+            ${lines}
+            <text x="${padX}" y="${H - 4}" fill="#9ca3af" font-size="9">${fmtPrice(min)}</text>
+            <text x="${W - padX}" y="${H - 4}" fill="#9ca3af" font-size="9" text-anchor="end">${fmtPrice(maxV)}</text>
+            <text x="${W / 2}" y="${H - 4}" fill="#6b7280" font-size="9" text-anchor="middle">${esc(plan.historyLabel)} · rango 5–95% · línea verde = precio actual</text>
+        </svg>`;
+    }
+
+    function planCallout(coin, plan) {
+        if (plan.mode === 'broken') {
+            return {
+                color: '#ef4444',
+                text: `⚠️ El precio (${fmtPrice(plan.current)}) está por debajo del soporte del rango (${fmtPrice(plan.lo)}). Estructura rota: no promedies a la baja. Plan: espera un cierre diario por encima de ${fmtPrice(plan.lo)} con volumen. Si reconquista, entrada 1 en el retest de ${fmtPrice(plan.lo)} y entrada 2 en ${fmtPrice(plan.lo * 1.03)} tras confirmar. Invalidación: cierre diario por debajo de ${fmtPrice(plan.invalidation)}.`
+            };
+        }
+        if (plan.mode === 'extended') {
+            return {
+                color: '#f59e0b',
+                text: `⚠️ El precio (${fmtPrice(plan.current)}) está por encima del techo del rango (${fmtPrice(plan.hi)}). No persigas la vela: espera el retest de ${fmtPrice(plan.hi)} (entrada 1). Si el retest falla, añade en ${fmtPrice(plan.zones[0].price)} (38.2%) y ${fmtPrice(plan.zones[1].price)} (50%). Invalidación: cierre diario por debajo de ${fmtPrice(plan.invalidation)}.`
+            };
+        }
+        const best = plan.best;
+        if (!best) {
+            return { color: '#9ca3af', text: 'No hay zonas de entrada válidas con el historial disponible.' };
+        }
+        if (best.dist >= -1.5) {
+            return {
+                color: '#10b981',
+                text: `✅ El precio está dentro de la zona ${best.label} (${best.tag}). Ejecuta el primer tramo (${best.dca}% del capital) ahora y reserva el resto para las zonas inferiores. Invalidación: cierre diario por debajo de ${fmtPrice(plan.invalidation)}.`
+            };
+        }
+        return {
+            color: '#60a5fa',
+            text: `🎯 Mejor entrada ahora: orden límite en ${fmtPrice(best.price)} (${best.label} · ${best.tag}), un ${Math.abs(best.dist).toFixed(1)}% por debajo del precio actual. DCA recomendado: ${best.dca}% del capital. Si no llega, no persigas.`
+        };
+    }
+
+    function planTable(plan) {
+        const rows = (plan.table || plan.zones).map((z) => `<tr>
+            <td style="color:#fff;font-weight:700;">${esc(z.label)} <span style="color:#6b7280;font-weight:400;">${esc(z.tag)}</span></td>
+            <td style="color:#e5e7eb;">${fmtPrice(z.price)}</td>
+            <td style="color:${z.dist >= 0 ? '#f59e0b' : '#60a5fa'};">${z.dist >= 0 ? '+' : ''}${z.dist.toFixed(1)}%</td>
+            <td style="color:${z.color || '#9ca3af'};">${esc(z.state || '—')}</td>
+            <td style="color:#facc15;">${z.dca == null ? '—' : z.dca + '%'}</td>
+            <td style="color:#9ca3af;">${z.rr && z.rr > 0 ? z.rr.toFixed(2) + 'x' : '—'}</td>
+        </tr>`).join('');
+        return `<div style="overflow-x:auto;">
+            <table class="r100x-table">
+                <thead><tr><th>Zona</th><th>Precio</th><th>Desde actual</th><th>Estado</th><th>DCA</th><th>R:R</th></tr></thead>
+                <tbody>${rows}</tbody>
+            </table>
+        </div>`;
+    }
+
+    function renderAnalysis(coin, source) {
+        const history = ensureHistory(coin);
+        const readiness = computeReadiness(coin);
+        const plan = buildPlan(coin, history);
+        const result = document.getElementById('r100x-result');
+        if (!result) return;
+
+        state.coin = coin;
+        state.analysis = { coin, readiness, plan, source };
+
+        const color = scoreColor(readiness.score);
+        const level = readiness.score >= 75 ? 'ALTA' : (readiness.score >= 55 ? 'MEDIA' : 'BAJA');
+        const qColor = plan ? qualityColor(plan.quality) : '#9ca3af';
+        const qLevel = plan
+            ? (plan.mode === 'broken' ? 'BLOQUEADA' : (plan.mode === 'extended' ? 'ESPERAR RETEST' : (plan.quality >= 70 ? 'BUENA' : (plan.quality >= 45 ? 'MEDIA' : 'BAJA'))))
+            : 'SIN DATOS';
+        const sym = String(coin.symbol || '').toUpperCase();
+        const pct24 = num(coin.price_change_percentage_24h_in_currency);
+        const pct7 = num(coin.price_change_percentage_7d_in_currency);
+        const pct30 = num(coin.price_change_percentage_30d_in_currency);
+        const mcap = num(coin.market_cap);
+        const vol = num(coin.total_volume);
+        const volMcap = (mcap && vol) ? ((vol / mcap) * 100).toFixed(1) + '%' : 'N/D';
+        const passed = readiness.checks.filter((c) => c.met === 'yes').length;
+        const partial = readiness.checks.filter((c) => c.met === 'partial').length;
+        const failed = readiness.checks.filter((c) => c.met === 'no').length;
+        const callout = plan ? planCallout(coin, plan) : null;
+
+        let planTitle = '📌 Plan DCA:';
+        let target1Label = 'Objetivo 1 (techo del rango)';
+        let target2Label = 'Objetivo 2 (máximo/Test Pump)';
+        let invalidationNote = '(−3% del soporte del rango)';
+        let triggerLine = '';
+        if (plan && plan.mode === 'broken') {
+            planTitle = '📌 Plan tras reconquista:';
+            target1Label = 'Objetivo 1 (primera resistencia)';
+            target2Label = 'Objetivo 2 (techo del rango)';
+            triggerLine = `🔔 Trigger: cierre diario por encima de <strong>${fmtPrice(plan.trigger)}</strong> con volumen. No comprar antes.`;
+        } else if (plan && plan.mode === 'extended') {
+            planTitle = '📌 Plan tras retest:';
+            target1Label = 'Objetivo 1 (medida del rango)';
+            target2Label = 'Objetivo 2 (extensión 1.618)';
+            invalidationNote = '(−3% del techo del rango)';
+            triggerLine = `🔔 Trigger: retest confirmado del techo en <strong>${fmtPrice(plan.trigger)}</strong>. No perseguir la vela.`;
+        }
+
+        const links = [];
+        if (coin.coingeckoId) links.push(`<a class="r100x-link" href="https://www.coingecko.com/en/coins/${encodeURIComponent(coin.coingeckoId)}" target="_blank" rel="noopener noreferrer">CoinGecko ↗</a>`);
+        if (coin.binanceSymbol) links.push(`<a class="r100x-link" href="https://www.tradingview.com/chart/?symbol=BINANCE%3A${encodeURIComponent(coin.binanceSymbol)}" target="_blank" rel="noopener noreferrer">TradingView ↗</a>`);
+        links.push(`<button type="button" class="r100x-link" id="r100x-copy" style="cursor:pointer;">📋 Copiar plan</button>`);
+
+        result.innerHTML = `
+            <div class="r100x-head">
+                <div class="r100x-coin">
+                    ${coin.image ? `<img src="${esc(coin.image)}" alt="" />` : ''}
+                    <div>
+                        <div class="r100x-coin-name">${esc(sym)} <span style="font-size:11px;color:#9ca3af;font-weight:400;">${esc(coin.name || '')}</span></div>
+                        <div class="r100x-coin-sub">${fmtPrice(coin.current_price)} · fuente: ${esc(source)}</div>
+                    </div>
+                </div>
+                <div class="r100x-scorebox">
+                    <div class="r100x-score-label">Readiness 100X</div>
+                    <div class="r100x-score-value" style="color:${color};">${readiness.score}%</div>
+                    <div class="r100x-score-level" style="color:${color};">Nivel ${level}</div>
+                    <div class="r100x-quality">
+                        <div class="r100x-score-label">Calidad de entrada</div>
+                        <div style="font-size:13px;font-weight:800;color:${qColor};">${plan ? plan.quality : '—'}/100 · ${qLevel}</div>
+                        <div class="r100x-quality-bar"><div style="height:100%;width:${plan ? plan.quality : 0}%;background:${qColor};"></div></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="r100x-chips">
+                ${metricChip('24h', fmtPct(pct24), pctColor(pct24))}
+                ${metricChip('7d', fmtPct(pct7), pctColor(pct7))}
+                ${metricChip('30d', fmtPct(pct30), pctColor(pct30))}
+                ${metricChip('Market Cap', mcap ? fmtUsd(mcap) : 'N/D')}
+                ${metricChip('Vol. 24h', fmtUsd(vol))}
+                ${metricChip('Vol/MCap', volMcap)}
+                ${plan ? metricChip('Drawdown', '-' + plan.drawdown.toFixed(1) + '%', plan.drawdown > 50 ? '#ef4444' : '#10b981') : ''}
+                ${plan ? metricChip('Rango', fmtPrice(plan.lo) + ' – ' + fmtPrice(plan.hi)) : ''}
+            </div>
+
+            <div class="r100x-grid">
+                <div class="r100x-card">
+                    <h4>🧩 Parámetros evaluados · <span style="color:#10b981;">${passed} cumplidos</span> · <span style="color:#f59e0b;">${partial} parciales</span> · <span style="color:#ef4444;">${failed} fallidos</span></h4>
+                    ${readiness.checks.map(factorHtml).join('')}
+                    <div style="font-size:9px;color:#6b7280;margin-top:6px;">Score = Acumulación (25) + No explotada (25) + Test Pump (25) + Liquidez (25). Cada bloque muestra su porcentaje de cumplimiento.</div>
+                </div>
+                <div class="r100x-card">
+                    <h4>🎯 Mejores puntos de entrada</h4>
+                    ${callout ? `<div class="r100x-callout" style="color:${callout.color};background:${callout.color}14;border:1px solid ${callout.color}55;">${callout.text}</div>` : ''}
+                    ${plan && plan.plan.length ? plan.plan.map((z, i) => entryCard(z, i + 1, plan.mode)).join('') : ''}
+                    ${plan ? planTable(plan) : '<div class="r100x-empty">Sin historial suficiente para calcular entradas.</div>'}
+                </div>
+            </div>
+
+            ${plan ? `<div class="r100x-card" style="margin-bottom:10px;">
+                <h4>📈 Historial y zonas de entrada</h4>
+                <div class="r100x-chart">${chartHtml(plan)}</div>
+                <div class="r100x-plan" style="margin-top:8px;">
+                    ${triggerLine ? `<div style="color:#f59e0b;margin-bottom:3px;">${triggerLine}</div>` : ''}
+                    <div>${planTitle} ${plan.plan.length ? plan.plan.map((z) => `<strong>${z.dca}%</strong> en ${esc(z.label)} (${fmtPrice(z.price)})`).join(' · ') : 'Esperar confirmación de estructura antes de repartir capital.'}</div>
+                    <div>🎯 ${target1Label}: <strong>${fmtPrice(plan.target1)}</strong> (${fmtPct(((plan.target1 / plan.current) - 1) * 100, 1)}) · ${target2Label}: <strong>${fmtPrice(plan.target2)}</strong> (${fmtPct(((plan.target2 / plan.current) - 1) * 100, 1)}).</div>
+                    <div>🛑 Invalidación: cierre diario por debajo de <strong>${fmtPrice(plan.invalidation)}</strong> ${invalidationNote}.</div>
+                </div>
+                <div class="r100x-links">${links.join('')}</div>
+            </div>` : `<div class="r100x-card"><div class="r100x-links">${links.join('')}</div></div>`}
+
+            <div style="font-size:9px;color:#6b7280;margin-top:6px;line-height:1.5;">Radar educativo: el score mide condiciones de explosión, no garantiza un 100X. El plan de entrada usa Fibonacci del rango y percentiles 5–95% del historial; valida siempre la estructura y el riesgo.</div>
+        `;
+
+        const copyBtn = document.getElementById('r100x-copy');
+        if (copyBtn) copyBtn.addEventListener('click', () => copyPlan());
+    }
+
+    function copyPlan() {
+        const analysis = state.analysis;
+        if (!analysis) return;
+        const { coin, readiness, plan, source } = analysis;
+        const sym = String(coin.symbol || '').toUpperCase();
+        const lines = [
+            `🎯 RADAR 100X · ${sym} (${coin.name || ''})`,
+            `Precio actual: ${fmtPrice(coin.current_price)} · Fuente: ${source}`,
+            `Readiness 100X: ${readiness.score}% · Calidad de entrada: ${plan ? plan.quality + '/100' : 'N/D'}`,
+            '',
+            'Parámetros:',
+            ...readiness.checks.map((c) => `${MET_ICON[c.met]} ${c.label}: ${c.pts}/${c.max} (${Math.round((c.pts / c.max) * 100)}%) — ${c.why}`),
+            ''
+        ];
+        if (plan) {
+            lines.push(`Rango 5–95%: ${fmtPrice(plan.lo)} – ${fmtPrice(plan.hi)} · Drawdown: -${plan.drawdown.toFixed(1)}%`);
+            if (plan.mode === 'range' && plan.best) {
+                lines.push(`Mejor entrada: ${plan.best.label} en ${fmtPrice(plan.best.price)} (${plan.best.dist.toFixed(1)}%) · DCA ${plan.best.dca}%`);
+                lines.push(`Plan DCA: ${plan.plan.map((z) => `${z.dca}% en ${z.label} ${fmtPrice(z.price)}`).join(' · ')}`);
+                lines.push(`Objetivo 1 (techo del rango): ${fmtPrice(plan.target1)} · Objetivo 2 (máximo/Test Pump): ${fmtPrice(plan.target2)}`);
+                lines.push(`Invalidación: cierre diario < ${fmtPrice(plan.invalidation)} (−3% del soporte del rango)`);
+            } else if (plan.mode === 'broken') {
+                lines.push(`Estructura rota: NO comprar hasta cierre diario > ${fmtPrice(plan.trigger)} con volumen.`);
+                lines.push(`Plan tras reconquista: ${plan.plan.map((z) => `${z.dca}% en ${z.label} ${fmtPrice(z.price)}`).join(' · ')}`);
+                lines.push(`Objetivo 1 (primera resistencia): ${fmtPrice(plan.target1)} · Objetivo 2 (techo del rango): ${fmtPrice(plan.target2)}`);
+                lines.push(`Invalidación: cierre diario < ${fmtPrice(plan.invalidation)} (−3% del soporte del rango)`);
+            } else if (plan.mode === 'extended') {
+                lines.push(`Precio extendido: no perseguir. Esperar retest del techo en ${fmtPrice(plan.trigger)}.`);
+                lines.push(`Plan tras retest: ${plan.plan.map((z) => `${z.dca}% en ${z.label} ${fmtPrice(z.price)}`).join(' · ')}`);
+                lines.push(`Objetivo 1 (medida del rango): ${fmtPrice(plan.target1)} · Objetivo 2 (extensión 1.618): ${fmtPrice(plan.target2)}`);
+                lines.push(`Invalidación: cierre diario < ${fmtPrice(plan.invalidation)} (−3% del techo del rango)`);
+            }
+        }
+        const text = lines.join('\n');
+        const done = () => setStatus('📋 Plan copiado al portapapeles.', '#10b981');
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+        } else {
+            fallbackCopy(text, done);
+        }
+    }
+
+    function fallbackCopy(text, done) {
+        try {
+            const area = document.createElement('textarea');
+            area.value = text;
+            area.style.position = 'fixed';
+            area.style.opacity = '0';
+            document.body.appendChild(area);
+            area.select();
+            document.execCommand('copy');
+            area.remove();
+            done();
+        } catch (error) {
+            setStatus('No se pudo copiar el plan. Selecciona el texto manualmente.', '#ef4444');
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Análisis
+    // ------------------------------------------------------------------------
+    function skeleton(query) {
+        const result = document.getElementById('r100x-result');
+        if (!result) return;
+        result.innerHTML = `<div class="r100x-card"><div class="r100x-empty">⏳ Analizando <strong style="color:#fff;">${esc(query)}</strong> con Binance y CoinGecko…</div></div>`;
+    }
+
+    async function analyze(query) {
+        const q = String(query || '').trim();
+        if (!q) {
+            setStatus('Escribe un ticker o nombre de cripto.', '#ef4444');
+            document.getElementById('r100x-input')?.focus();
+            return;
+        }
+        if (state.busy) return;
+        state.busy = true;
+        const token = ++state.seq;
+        const btn = document.getElementById('r100x-analyze');
+        if (btn) btn.disabled = true;
+        skeleton(q);
+        setStatus(`⏳ Analizando ${esc(q.toUpperCase())} con Binance y CoinGecko…`, '#f59e0b');
+
+        try {
+            const cgPromise = fetchCoinGeckoCoin(q);
+            cgPromise.catch(() => {});
+            let binanceCoin = null;
+            try { binanceCoin = await fetchBinanceCoin(q); } catch (error) { binanceCoin = null; }
+            if (token !== state.seq) return;
+
+            if (binanceCoin) {
+                renderAnalysis(binanceCoin, 'Binance Spot · completando Market Cap…');
+                setStatus(`✅ ${esc(String(binanceCoin.symbol || '').toUpperCase())} cargada desde Binance; completando Market Cap con CoinGecko…`, '#f59e0b');
+            } else {
+                setStatus(`⏳ Binance no cotiza ${esc(q.toUpperCase())}USDT; consultando CoinGecko…`, '#f59e0b');
+            }
+
+            let cgCoin = null;
+            try { cgCoin = await withTimeout(cgPromise, 45000); } catch (error) { cgCoin = null; }
+            if (token !== state.seq) return;
+
+            if (cgCoin) {
+                const merged = mergeCoins(binanceCoin, cgCoin);
+                renderAnalysis(merged, binanceCoin ? 'Binance + CoinGecko' : 'CoinGecko');
+                setStatus(`✅ ${esc(String(merged.symbol || '').toUpperCase())} analizada · ${binanceCoin ? 'Binance + CoinGecko' : 'CoinGecko'} (Market Cap incluido).`, '#10b981');
+            } else if (binanceCoin) {
+                setStatus(`⚠️ ${esc(String(binanceCoin.symbol || '').toUpperCase())}: CoinGecko no respondió; score calculado solo con Binance (sin Market Cap).`, '#f59e0b');
+            } else {
+                throw new Error('No se encontró el activo en Binance ni en CoinGecko');
+            }
+
+            state.lastQuery = q.toUpperCase();
+            try { localStorage.setItem(LAST_KEY, state.lastQuery); } catch (error) { /* almacenamiento no disponible */ }
+        } catch (error) {
+            if (token !== state.seq) return;
+            const result = document.getElementById('r100x-result');
+            if (result) {
+                result.innerHTML = `<div class="r100x-card"><div class="r100x-empty" style="color:#fca5a5;">⚠️ ${esc(error.message)}. Prueba con el ticker exacto (ej. PEPE) o espera unos segundos si CoinGecko está limitado.</div></div>`;
+            }
+            setStatus('No se pudo analizar el activo.', '#ef4444');
+        } finally {
+            if (token === state.seq) {
+                state.busy = false;
+                if (btn) btn.disabled = false;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Apertura y cierre
+    // ------------------------------------------------------------------------
+    function openModal(prefill) {
+        overlay.style.display = 'block';
+        modal.style.display = 'block';
+        modal.scrollTop = 0;
+        const input = document.getElementById('r100x-input');
+        if (prefill) input.value = prefill;
+        else if (!input.value && state.lastQuery) input.value = state.lastQuery;
+        loadSuggestions(false);
+        if (state.lastQuery && !state.analysis) {
+            setStatus(`Último análisis: ${esc(state.lastQuery)}. Pulsa Analizar o usa un acceso rápido.`, '#9ca3af');
+        }
+        window.setTimeout(() => input.focus(), 80);
+    }
+
+    function closeModal() {
+        modal.style.display = 'none';
+        overlay.style.display = 'none';
+    }
+
+    document.getElementById('r100x-close').addEventListener('click', closeModal);
+    overlay.addEventListener('click', closeModal);
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && modal.style.display === 'block') closeModal();
+    });
+
+    document.getElementById('r100x-analyze').addEventListener('click', () => {
+        analyze(document.getElementById('r100x-input').value);
+    });
+    document.getElementById('r100x-refresh').addEventListener('click', () => {
+        const value = document.getElementById('r100x-input').value || state.lastQuery;
+        if (value) analyze(value);
+        else setStatus('Todavía no hay un análisis para repetir.', '#f59e0b');
+    });
+    document.getElementById('r100x-input').addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            analyze(event.target.value);
+        }
+    });
+    document.getElementById('r100x-quick').addEventListener('click', (event) => {
+        const chip = event.target.closest('[data-r100x-quick]');
+        if (!chip) return;
+        const symbol = chip.getAttribute('data-r100x-quick');
+        document.getElementById('r100x-input').value = symbol;
+        analyze(symbol);
+    });
+
+    // ------------------------------------------------------------------------
+    // Botón del dock + acceso desde el Playbook
+    // ------------------------------------------------------------------------
+    function installDockButton() {
+        if (document.getElementById('dock-btn-radar100x')) return true;
+        const dock = document.getElementById('master-unified-bottom-dock');
+        if (!dock) return false;
+        const button = document.createElement('button');
+        button.id = 'dock-btn-radar100x';
+        button.type = 'button';
+        button.className = 'dock-btn is-amber';
+        button.title = 'Abrir el Radar 100X Pro para cualquier cripto';
+        button.innerHTML = '<span class="dock-icon">🎯</span><span class="dock-label">Radar 100X</span>';
+        button.addEventListener('click', () => openModal());
+        dock.appendChild(button);
+        return true;
+    }
+
+    function installPlaybookButton() {
+        if (document.getElementById('p6-open-radar100x')) return true;
+        const anchor = document.getElementById('p6-analyze-custom');
+        if (!anchor) return false;
+        const button = document.createElement('button');
+        button.id = 'p6-open-radar100x';
+        button.type = 'button';
+        button.textContent = '🎯 Radar 100X Pro';
+        button.style.cssText = 'background:#facc15;color:#000;border:none;padding:7px 12px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;';
+        button.addEventListener('click', () => openModal(document.getElementById('p6-custom-asset')?.value || ''));
+        anchor.insertAdjacentElement('afterend', button);
+        return true;
+    }
+
+    if (!installDockButton()) {
+        let attempts = 0;
+        const watcher = window.setInterval(() => {
+            attempts += 1;
+            if (installDockButton() || attempts >= 25) window.clearInterval(watcher);
+        }, 400);
+    }
+    if (!installPlaybookButton()) {
+        let attempts = 0;
+        const watcher = window.setInterval(() => {
+            attempts += 1;
+            if (installPlaybookButton() || attempts >= 25) window.clearInterval(watcher);
+        }, 400);
+    }
+
+    renderQuick();
+    renderSuggestions();
+
+    try { state.lastQuery = localStorage.getItem(LAST_KEY) || ''; } catch (error) { state.lastQuery = ''; }
+    if (state.lastQuery) {
+        const input = document.getElementById('r100x-input');
+        if (input) input.value = state.lastQuery;
+    }
+
+    if (window.location.hash === '#radar100x') openModal();
+
+    window.Radar100xPro = Object.freeze({
+        open: openModal,
+        close: closeModal,
+        analyze: (query) => analyze(query),
+        getState: () => ({
+            busy: state.busy,
+            coin: state.coin ? String(state.coin.symbol || '').toUpperCase() : null,
+            score: state.analysis ? state.analysis.readiness.score : null,
+            quality: state.analysis && state.analysis.plan ? state.analysis.plan.quality : null
+        }),
+        storageKey: LAST_KEY
+    });
+})();
