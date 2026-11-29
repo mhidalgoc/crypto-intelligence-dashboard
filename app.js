@@ -29451,6 +29451,13 @@
         else if (state.mode === 'quant' && viewVisible()) ensureQuantStarted();
     }
 
+    // Sincronización con el buscador maestro del Panel 03.
+    window.addEventListener('panel3:assetChanged', (event) => {
+        const detail = event.detail || {};
+        const symbol = normalizeSymbol(detail.symbol || detail.binancePair || '');
+        if (symbol && symbol !== state.symbol) setSymbol(symbol, false);
+    });
+
     document.querySelectorAll('[data-tq-pair]').forEach((button) => {
         button.addEventListener('click', () => setSymbol(button.getAttribute('data-tq-pair'), false));
     });
@@ -29561,4 +29568,1029 @@
     link.style.cssText = 'background:#151924;color:#f59e0b;border:1px solid #f59e0b;padding:5px 10px;border-radius:6px;font-size:12px;font-weight:bold;text-decoration:none;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;line-height:1;white-space:nowrap;';
 
     actions.appendChild(link);
+})();
+
+// ============================================================================
+// PANEL 03 · MASTER ASSET HUB (FICHA PRO + SINCRONIZACIÓN GLOBAL)
+// Extensión auto-inyectable. Inserta una ficha maestra encima de las
+// herramientas existentes y sincroniza el activo con el Panel 03.
+// ============================================================================
+(function initPanel3MasterAssetHub() {
+    'use strict';
+
+    const HUB_ID = 'p3-master-asset-hub';
+    const STYLE_ID = 'p3-master-asset-hub-style';
+    const COLLAPSE_KEY = 'crypto_p3_master_hub_collapsed_v1';
+    const CACHE_TTL = 90000;
+
+    if (document.getElementById(HUB_ID)) return;
+
+    const panel = document.getElementById('panel-deep-dive');
+    const header = panel ? panel.querySelector('header.section-heading') : null;
+    if (!panel || !header) return;
+
+    const QUICK_ASSETS = [
+        { symbol: 'BTC', id: 'bitcoin', name: 'Bitcoin' },
+        { symbol: 'ETH', id: 'ethereum', name: 'Ethereum' },
+        { symbol: 'SOL', id: 'solana', name: 'Solana' },
+        { symbol: 'SUI', id: 'sui', name: 'Sui' },
+        { symbol: 'XRP', id: 'ripple', name: 'XRP' },
+        { symbol: 'BNB', id: 'binancecoin', name: 'BNB' }
+    ];
+
+    const cache = new Map();
+    const state = {
+        current: null,
+        detail: null,
+        futures: null,
+        loading: false,
+        error: null,
+        lastAsset: null,
+        tab: 'spot',
+        tagsExpanded: false,
+        collapsed: false,
+        searchTimer: null,
+        searchSeq: 0,
+        requestSeq: 0,
+        countdownTimer: null,
+        initialAttempted: false,
+        userSelected: false,
+        lastQuery: ''
+    };
+
+    // ------------------------------------------------------------------------
+    // Utilidades
+    // ------------------------------------------------------------------------
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
+    }
+
+    function num(value) {
+        if (value === null || value === undefined || value === '') return null;
+        const n = Number(value);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function clamp(value, min, max) {
+        return Math.min(Math.max(value, min), max);
+    }
+
+    function fmtUsd(value) {
+        const n = num(value);
+        if (n == null) return 'N/D';
+        if (n === 0) return '$0';
+        const sign = n < 0 ? '-' : '';
+        const abs = Math.abs(n);
+        if (abs >= 1e12) return `${sign}$${(abs / 1e12).toFixed(2)}T`;
+        if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+        if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
+        if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
+        return `${sign}$${abs.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+    }
+
+    function fmtPrice(value) {
+        const n = num(value);
+        if (n == null) return '—';
+        const abs = Math.abs(n);
+        const decimals = abs >= 1000 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : 8;
+        return '$' + n.toLocaleString('en-US', { maximumFractionDigits: decimals });
+    }
+
+    function fmtPct(value, digits = 2) {
+        const n = num(value);
+        if (n == null) return 'N/D';
+        return `${n >= 0 ? '+' : ''}${n.toFixed(digits)}%`;
+    }
+
+    function fmtNumber(value) {
+        const n = num(value);
+        if (n == null) return 'N/D';
+        return n.toLocaleString('en-US', { maximumFractionDigits: 0 });
+    }
+
+    function fmtDate(value) {
+        if (!value) return '—';
+        try {
+            return new Date(value).toLocaleDateString('es-ES', { day: '2-digit', month: 'short', year: 'numeric' });
+        } catch (error) {
+            return '—';
+        }
+    }
+
+    function fmtTime(value) {
+        if (!value) return '—';
+        try {
+            return new Date(value).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', hour12: false });
+        } catch (error) {
+            return '—';
+        }
+    }
+
+    function pctColor(value) {
+        const n = num(value);
+        if (n == null) return '#9ca3af';
+        return n > 0 ? '#10b981' : (n < 0 ? '#ef4444' : '#9ca3af');
+    }
+
+    function stripHtml(html) {
+        const text = String(html || '');
+        if (!text) return '';
+        try {
+            const parsed = new DOMParser().parseFromString(text, 'text/html');
+            return String(parsed.body.textContent || '').replace(/\s+/g, ' ').trim();
+        } catch (error) {
+            return text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+        }
+    }
+
+    function safeUrl(value) {
+        const text = String(value || '').trim();
+        if (!text) return '';
+        try {
+            const url = new URL(text);
+            return (url.protocol === 'http:' || url.protocol === 'https:') ? url.href : '';
+        } catch (error) {
+            return '';
+        }
+    }
+
+    function cacheGet(key) {
+        const entry = cache.get(key);
+        if (!entry) return null;
+        if (Date.now() - entry.at > CACHE_TTL) {
+            cache.delete(key);
+            return null;
+        }
+        return entry.value;
+    }
+
+    function cacheSet(key, value) {
+        cache.set(key, { at: Date.now(), value });
+        return value;
+    }
+
+    function cgUrl(url) {
+        if (typeof window.QuantCoingeckoKey === 'function' && String(url).includes('api.coingecko.com')) {
+            const key = window.QuantCoingeckoKey();
+            if (key) {
+                const separator = String(url).includes('?') ? '&' : '?';
+                return url + separator + 'x_cg_demo_api_key=' + encodeURIComponent(key);
+            }
+        }
+        return url;
+    }
+
+    async function fetchJson(url, timeoutMs = 22000) {
+        const attempts = [];
+        const local = typeof window.QuantLocalProxy === 'function' ? window.QuantLocalProxy(url) : null;
+        if (local) attempts.push(local);
+        attempts.push(url);
+        attempts.push('https://api.allorigins.win/raw?url=' + encodeURIComponent(url));
+
+        let lastError = null;
+        for (const target of attempts) {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const response = await fetch(target, { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                return await response.json();
+            } catch (error) {
+                lastError = error;
+            } finally {
+                window.clearTimeout(timer);
+            }
+        }
+        throw lastError || new Error('Sin conexión disponible');
+    }
+
+    function countdownText(nextFundingTime) {
+        const next = num(nextFundingTime);
+        if (next == null) return '—';
+        const remaining = Math.max(0, next - Date.now());
+        const totalSeconds = Math.floor(remaining / 1000);
+        const hours = String(Math.floor(totalSeconds / 3600)).padStart(2, '0');
+        const minutes = String(Math.floor((totalSeconds % 3600) / 60)).padStart(2, '0');
+        const seconds = String(totalSeconds % 60).padStart(2, '0');
+        return `${hours}:${minutes}:${seconds}`;
+    }
+
+    function humanizeError(error, symbol) {
+        const message = String(error && error.message ? error.message : '');
+        if (message.includes('429')) {
+            return `CoinGecko limitó las peticiones (429) al cargar ${symbol}. Espera unos segundos y pulsa Reintentar.`;
+        }
+        if (/failed to fetch|networkerror|abort|tiempo de espera|timeout/i.test(message)) {
+            return `No se pudo conectar con CoinGecko para ${symbol}. Revisa la conexión o pulsa Reintentar.`;
+        }
+        return `No se pudo cargar ${symbol}. ${message || 'Error de red.'}`;
+    }
+
+    function stopCountdown() {
+        if (state.countdownTimer) {
+            window.clearInterval(state.countdownTimer);
+            state.countdownTimer = null;
+        }
+    }
+
+    function startCountdown(nextFundingTime) {
+        stopCountdown();
+        const update = () => {
+            const el = document.getElementById('p3m-countdown');
+            if (el) el.textContent = countdownText(nextFundingTime);
+        };
+        update();
+        if (num(nextFundingTime) != null) {
+            state.countdownTimer = window.setInterval(update, 1000);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Estilos
+    // ------------------------------------------------------------------------
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        #${HUB_ID} { background:#0b0e14; border:1px solid #1f2937; border-radius:12px; padding:14px; margin:0 0 16px; color:#f3f4f6; box-shadow:0 10px 28px rgba(0,0,0,.35); }
+        #${HUB_ID} * { box-sizing:border-box; }
+        .p3m-top { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
+        .p3m-eyebrow { font-size:9px; text-transform:uppercase; letter-spacing:.08em; color:#f59e0b; font-weight:800; }
+        .p3m-top h3 { margin:2px 0 3px; font-size:16px; color:#fff; }
+        .p3m-top p { margin:0; font-size:10.5px; color:#9ca3af; }
+        .p3m-collapse { background:#151924; color:#f59e0b; border:1px solid #f59e0b; border-radius:6px; padding:6px 10px; font-size:10px; font-weight:700; cursor:pointer; white-space:nowrap; }
+        .p3m-collapse:hover { filter:brightness(1.15); }
+        .p3m-search-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+        .p3m-search-wrap { position:relative; flex:1; min-width:240px; }
+        .p3m-search-input { width:100%; background:#151924; border:1px solid #374151; color:#fff; padding:9px 12px; border-radius:7px; font-size:12px; }
+        .p3m-search-input:focus { outline:none; border-color:#f59e0b; box-shadow:0 0 0 2px rgba(245,158,11,.12); }
+        .p3m-search-input::placeholder { color:#6b7280; }
+        .p3m-suggestions { position:absolute; top:calc(100% + 4px); left:0; right:0; z-index:40; background:#111827; border:1px solid #374151; border-radius:8px; box-shadow:0 16px 36px rgba(0,0,0,.65); max-height:330px; overflow-y:auto; padding:4px; }
+        .p3m-sug { display:flex; align-items:center; gap:8px; width:100%; text-align:left; background:transparent; border:none; color:#d1d5db; padding:7px 8px; border-radius:6px; cursor:pointer; }
+        .p3m-sug:hover { background:#151924; }
+        .p3m-sug img, .p3m-sug-fallback { width:22px; height:22px; border-radius:50%; flex:0 0 22px; object-fit:cover; }
+        .p3m-sug-fallback { display:inline-flex; align-items:center; justify-content:center; background:#1f2937; color:#f59e0b; font-size:10px; font-weight:800; }
+        .p3m-sug-name { flex:1; min-width:0; font-size:11px; font-weight:700; color:#fff; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .p3m-sug-symbol { font-size:9.5px; color:#9ca3af; text-transform:uppercase; }
+        .p3m-sug-rank { font-size:9px; color:#6b7280; white-space:nowrap; }
+        .p3m-sug-empty { padding:10px; font-size:10px; color:#9ca3af; display:flex; justify-content:space-between; align-items:center; gap:8px; }
+        .p3m-status { font-size:9.5px; color:#6b7280; min-width:140px; text-align:right; line-height:1.45; }
+        .p3m-quick { display:flex; gap:5px; flex-wrap:wrap; margin-bottom:8px; }
+        .p3m-quick button { background:#151924; color:#d1d5db; border:1px solid #374151; border-radius:99px; padding:4px 10px; font-size:9.5px; font-weight:800; cursor:pointer; }
+        .p3m-quick button:hover { border-color:#f59e0b; color:#fcd34d; }
+        .p3m-quick button.is-active { background:#f59e0b; color:#000; border-color:#f59e0b; }
+        .p3m-error { display:flex; align-items:center; justify-content:space-between; gap:10px; background:rgba(239,68,68,.08); border:1px solid #7f1d1d; color:#fca5a5; border-radius:7px; padding:8px 10px; font-size:10px; line-height:1.5; margin-bottom:8px; }
+        .p3m-error button { background:#1f2937; color:#fca5a5; border:1px solid #7f1d1d; border-radius:5px; padding:4px 8px; font-size:9.5px; font-weight:700; cursor:pointer; }
+        .p3m-loading { display:flex; align-items:center; justify-content:center; gap:8px; min-height:120px; color:#9ca3af; font-size:11px; }
+        .p3m-spinner { width:16px; height:16px; border:2px solid #1f2937; border-top-color:#f59e0b; border-radius:50%; animation:p3mspin .8s linear infinite; }
+        @keyframes p3mspin { to { transform:rotate(360deg); } }
+        .p3m-grid { display:grid; grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr); gap:12px; }
+        .p3m-left, .p3m-right { min-width:0; }
+        .p3m-panel { background:#111827; border:1px solid #1f2937; border-radius:9px; padding:11px 12px; margin-bottom:10px; }
+        .p3m-panel:last-child { margin-bottom:0; }
+        .p3m-panel h4 { margin:0 0 8px; font-size:11px; color:#fcd34d; }
+        .p3m-asset-head { display:flex; align-items:center; gap:10px; background:linear-gradient(135deg,#151924,#111827); border:1px solid #1f2937; border-radius:9px; padding:11px 12px; margin-bottom:10px; }
+        .p3m-asset-logo { width:32px; height:32px; border-radius:50%; object-fit:cover; flex:0 0 32px; }
+        .p3m-asset-logo-fallback { width:32px; height:32px; border-radius:50%; flex:0 0 32px; display:flex; align-items:center; justify-content:center; background:#1f2937; color:#f59e0b; font-weight:900; }
+        .p3m-asset-name-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+        .p3m-asset-name { margin:0; font-size:15px; color:#fff; }
+        .p3m-asset-symbol { font-size:10px; font-weight:800; color:#9ca3af; text-transform:uppercase; }
+        .p3m-rank { font-size:8.5px; color:#f59e0b; border:1px solid #78350f; background:rgba(245,158,11,.08); border-radius:4px; padding:1px 5px; font-weight:800; }
+        .p3m-price-row { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; margin-top:3px; }
+        .p3m-price { font-size:22px; font-weight:900; color:#fff; line-height:1.1; }
+        .p3m-change { font-size:10px; font-weight:800; }
+        .p3m-asset-meta { margin-left:auto; text-align:right; font-size:9px; color:#6b7280; line-height:1.5; }
+        .p3m-tabs { display:flex; gap:5px; margin-bottom:8px; flex-wrap:wrap; }
+        .p3m-tab { background:#151924; color:#d1d5db; border:1px solid #374151; border-radius:5px; padding:5px 10px; font-size:10px; font-weight:800; cursor:pointer; }
+        .p3m-tab:hover { border-color:#f59e0b; color:#fcd34d; }
+        .p3m-tab.is-active { background:#f59e0b; color:#000; border-color:#f59e0b; }
+        .p3m-kv { display:grid; grid-template-columns:minmax(110px,.8fr) minmax(0,1.2fr); gap:8px; padding:6px 0; border-bottom:1px solid #1f2937; font-size:10px; align-items:start; }
+        .p3m-kv:last-child { border-bottom:none; }
+        .p3m-kv-label { color:#6b7280; }
+        .p3m-kv-value { text-align:right; color:#e5e7eb; font-weight:800; }
+        .p3m-kv-value small { display:block; color:#9ca3af; font-weight:400; font-size:8.5px; margin-top:1px; }
+        .p3m-supply { display:inline-flex; align-items:center; gap:6px; justify-content:flex-end; }
+        .p3m-supply svg { flex:0 0 28px; }
+        .p3m-notice { background:#0b0e14; border:1px dashed #374151; border-radius:7px; padding:12px; color:#9ca3af; font-size:10px; line-height:1.55; text-align:center; }
+        .p3m-links { display:flex; gap:5px; flex-wrap:wrap; }
+        .p3m-link { display:inline-flex; align-items:center; gap:3px; background:#151924; color:#d1d5db; border:1px solid #374151; border-radius:5px; padding:4px 8px; font-size:9px; font-weight:700; text-decoration:none; }
+        .p3m-link:hover { border-color:#60a5fa; filter:brightness(1.18); }
+        .p3m-converter { display:flex; flex-direction:column; gap:7px; }
+        .p3m-conv-row { display:grid; grid-template-columns:1fr 22px 1fr; align-items:end; gap:5px; }
+        .p3m-conv-field label { display:block; font-size:8.5px; text-transform:uppercase; letter-spacing:.05em; color:#6b7280; margin-bottom:3px; }
+        .p3m-conv-input { width:100%; background:#0b0e14; border:1px solid #374151; color:#fff; padding:7px 8px; border-radius:6px; font-size:12px; font-weight:800; }
+        .p3m-conv-input:focus { outline:none; border-color:#f59e0b; }
+        .p3m-conv-eq { text-align:center; color:#f59e0b; font-size:13px; padding-bottom:7px; }
+        .p3m-conv-note { font-size:8.5px; color:#6b7280; line-height:1.45; }
+        .p3m-range-labels { display:flex; justify-content:space-between; font-size:9px; color:#9ca3af; margin-bottom:4px; }
+        .p3m-range-track { position:relative; height:7px; background:#1f2937; border-radius:99px; overflow:hidden; }
+        .p3m-range-track span { position:absolute; top:-2px; bottom:-2px; width:3px; background:#facc15; border-radius:2px; transform:translateX(-50%); box-shadow:0 0 0 2px rgba(250,204,21,.16); }
+        .p3m-perf-row { display:flex; justify-content:space-between; gap:8px; padding:6px 0; border-bottom:1px solid #1f2937; font-size:9.5px; }
+        .p3m-perf-row:last-child { border-bottom:none; }
+        .p3m-perf-row span { color:#9ca3af; }
+        .p3m-perf-row strong { color:#e5e7eb; font-weight:800; text-align:right; }
+        .p3m-tags { display:flex; gap:4px; flex-wrap:wrap; }
+        .p3m-tag { background:#151924; border:1px solid #374151; color:#d1d5db; border-radius:99px; padding:3px 7px; font-size:8.5px; }
+        .p3m-tags-toggle { background:transparent; border:none; color:#60a5fa; font-size:8.5px; font-weight:700; cursor:pointer; padding:3px 0; }
+        .p3m-about { background:#0b0e14; border:1px solid #1f2937; border-radius:7px; padding:8px 9px; }
+        .p3m-about summary { cursor:pointer; color:#f59e0b; font-size:10px; font-weight:800; }
+        .p3m-about-text { margin-top:7px; color:#9ca3af; font-size:9.5px; line-height:1.6; max-height:220px; overflow-y:auto; padding-right:3px; }
+        .p3m-muted { color:#6b7280; font-size:9.5px; line-height:1.5; }
+        .p3m-tagline { font-size:9px; color:#6b7280; line-height:1.5; margin-top:6px; }
+        @media (max-width: 980px) {
+            .p3m-grid { grid-template-columns:1fr; }
+            .p3m-asset-meta { margin-left:0; text-align:left; width:100%; }
+        }
+        @media (max-width: 620px) {
+            .p3m-top { align-items:flex-start; }
+            .p3m-collapse { width:100%; }
+            .p3m-conv-row { grid-template-columns:1fr; }
+            .p3m-conv-eq { padding:0; }
+            .p3m-status { text-align:left; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    // ------------------------------------------------------------------------
+    // Shell
+    // ------------------------------------------------------------------------
+    const hub = document.createElement('section');
+    hub.id = HUB_ID;
+    hub.setAttribute('aria-label', 'Ficha maestra del activo y buscador universal');
+    hub.innerHTML = `
+        <div class="p3m-top">
+            <div>
+                <div class="p3m-eyebrow">Panel 03 · Ficha maestra</div>
+                <h3>Buscador universal de activos</h3>
+                <p>Selecciona una cripto y sincroniza el gráfico, la señal, los derivados, el simulador y el Studio del Panel 03.</p>
+            </div>
+            <button id="p3m-collapse" type="button" class="p3m-collapse">🔽 Contraer Ficha</button>
+        </div>
+        <div class="p3m-search-row">
+            <div class="p3m-search-wrap">
+                <input id="p3m-search-input" class="p3m-search-input" type="search" placeholder="Busca BTC, Ethereum, SOL, PEPE…" autocomplete="off" aria-label="Buscar cualquier criptomoneda" />
+                <div id="p3m-suggestions" class="p3m-suggestions" hidden></div>
+            </div>
+            <span id="p3m-status" class="p3m-status">Cargando Bitcoin por defecto…</span>
+        </div>
+        <div id="p3m-quick" class="p3m-quick">
+            ${QUICK_ASSETS.map((asset) => `<button type="button" data-p3m-quick="${asset.symbol}">${asset.symbol}</button>`).join('')}
+        </div>
+        <div id="p3m-error" class="p3m-error" hidden>
+            <span id="p3m-error-text"></span>
+            <button type="button" data-p3m-retry>Reintentar</button>
+        </div>
+        <div id="p3m-body" aria-live="polite">
+            <div class="p3m-loading"><span class="p3m-spinner"></span> Cargando ficha…</div>
+        </div>
+    `;
+    header.insertAdjacentElement('afterend', hub);
+
+    const searchInput = document.getElementById('p3m-search-input');
+    const suggestionsBox = document.getElementById('p3m-suggestions');
+    const quickBox = document.getElementById('p3m-quick');
+    const statusEl = document.getElementById('p3m-status');
+    const bodyEl = document.getElementById('p3m-body');
+    const errorEl = document.getElementById('p3m-error');
+    const errorTextEl = document.getElementById('p3m-error-text');
+    const collapseBtn = document.getElementById('p3m-collapse');
+
+    function setStatus(text, color) {
+        if (!statusEl) return;
+        statusEl.textContent = text;
+        statusEl.style.color = color || '#6b7280';
+    }
+
+    function showError(message) {
+        if (!errorEl || !errorTextEl) return;
+        errorTextEl.textContent = message;
+        errorEl.hidden = false;
+    }
+
+    function hideError() {
+        if (errorEl) errorEl.hidden = true;
+    }
+
+    function applyCollapsed(collapsed) {
+        state.collapsed = !!collapsed;
+        if (bodyEl) bodyEl.hidden = state.collapsed;
+        if (collapseBtn) collapseBtn.textContent = state.collapsed ? '🔼 Expandir Ficha' : '🔽 Contraer Ficha';
+        try { localStorage.setItem(COLLAPSE_KEY, state.collapsed ? '1' : '0'); } catch (error) { /* sin almacenamiento */ }
+    }
+
+    try { state.collapsed = localStorage.getItem(COLLAPSE_KEY) === '1'; } catch (error) { state.collapsed = false; }
+    applyCollapsed(state.collapsed);
+
+    collapseBtn.addEventListener('click', () => {
+        applyCollapsed(!state.collapsed);
+        hideSuggestions();
+    });
+
+    function paintQuick() {
+        if (!quickBox) return;
+        quickBox.querySelectorAll('[data-p3m-quick]').forEach((button) => {
+            button.classList.toggle('is-active', !!(state.current && state.current.symbol === button.getAttribute('data-p3m-quick')));
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // Búsqueda
+    // ------------------------------------------------------------------------
+    function hideSuggestions() {
+        state.searchSeq += 1;
+        if (suggestionsBox) {
+            suggestionsBox.hidden = true;
+            suggestionsBox.innerHTML = '';
+        }
+        state.lastQuery = '';
+    }
+
+    function renderSuggestions(coins, errorMessage) {
+        if (!suggestionsBox) return;
+        if (errorMessage) {
+            suggestionsBox.innerHTML = `<div class="p3m-sug-empty"><span>${esc(errorMessage)}</span><button type="button" class="p3m-link" data-p3m-search-retry>Reintentar</button></div>`;
+            suggestionsBox.hidden = false;
+            return;
+        }
+        const list = (Array.isArray(coins) ? coins : []).slice(0, 12);
+        if (!list.length) {
+            suggestionsBox.innerHTML = '<div class="p3m-sug-empty"><span>Sin resultados para esa búsqueda.</span></div>';
+            suggestionsBox.hidden = false;
+            return;
+        }
+        suggestionsBox.innerHTML = list.map((coin) => {
+            const symbol = String(coin.symbol || '').toUpperCase();
+            const name = String(coin.name || symbol);
+            const rank = num(coin.market_cap_rank);
+            const thumb = String(coin.thumb || coin.large || '');
+            const logo = thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy" />` : `<span class="p3m-sug-fallback">${esc(symbol.slice(0, 1) || '?')}</span>`;
+            return `<button type="button" class="p3m-sug" data-p3m-id="${esc(coin.id)}" data-p3m-symbol="${esc(symbol)}" data-p3m-name="${esc(name)}" data-p3m-rank="${rank == null ? '' : rank}">
+                ${logo}
+                <span class="p3m-sug-name">${esc(name)}</span>
+                <span class="p3m-sug-symbol">${esc(symbol)}</span>
+                <span class="p3m-sug-rank">${rank != null ? '#' + rank : '—'}</span>
+            </button>`;
+        }).join('');
+        suggestionsBox.hidden = false;
+    }
+
+    async function searchSuggestions(query) {
+        const cleaned = String(query || '').trim();
+        if (cleaned.length < 2) {
+            hideSuggestions();
+            return;
+        }
+        const seq = ++state.searchSeq;
+        state.lastQuery = cleaned;
+        const cacheKey = 'search:' + cleaned.toLowerCase();
+        const cached = cacheGet(cacheKey);
+        if (cached) {
+            renderSuggestions(cached);
+            return;
+        }
+        if (suggestionsBox) {
+            suggestionsBox.innerHTML = '<div class="p3m-sug-empty"><span>Buscando en CoinGecko…</span></div>';
+            suggestionsBox.hidden = false;
+        }
+        try {
+            const url = cgUrl('https://api.coingecko.com/api/v3/search?query=' + encodeURIComponent(cleaned));
+            const data = await fetchJson(url, 18000);
+            if (seq !== state.searchSeq) return;
+            const coins = data && Array.isArray(data.coins) ? data.coins : [];
+            cacheSet(cacheKey, coins);
+            renderSuggestions(coins);
+        } catch (error) {
+            if (seq !== state.searchSeq) return;
+            const message = String(error.message || '').includes('429')
+                ? 'CoinGecko limitó las búsquedas (429). Espera unos segundos.'
+                : 'No se pudo buscar en CoinGecko.';
+            renderSuggestions([], message);
+        }
+    }
+
+    function onSearchInput(value, immediate) {
+        window.clearTimeout(state.searchTimer);
+        const query = String(value || '').trim();
+        if (query.length >= 2) state.userSelected = true;
+        if (query.length < 2) {
+            hideSuggestions();
+            return;
+        }
+        state.searchTimer = window.setTimeout(() => searchSuggestions(query), immediate ? 0 : 400);
+    }
+
+    if (searchInput) {
+        searchInput.addEventListener('input', () => onSearchInput(searchInput.value, false));
+        searchInput.addEventListener('focus', () => {
+            if (state.lastQuery && suggestionsBox && suggestionsBox.innerHTML) suggestionsBox.hidden = false;
+        });
+        searchInput.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape') hideSuggestions();
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                const first = suggestionsBox && suggestionsBox.querySelector('[data-p3m-id]');
+                if (first) first.click();
+            }
+        });
+    }
+
+    suggestionsBox.addEventListener('click', (event) => {
+        const retry = event.target.closest('[data-p3m-search-retry]');
+        if (retry) {
+            searchSuggestions(state.lastQuery);
+            return;
+        }
+        const button = event.target.closest('[data-p3m-id]');
+        if (!button) return;
+        const asset = {
+            id: button.getAttribute('data-p3m-id'),
+            symbol: button.getAttribute('data-p3m-symbol'),
+            name: button.getAttribute('data-p3m-name'),
+            market_cap_rank: num(button.getAttribute('data-p3m-rank'))
+        };
+        hideSuggestions();
+        if (searchInput) searchInput.value = asset.symbol;
+        loadAsset(asset, { user: true });
+    });
+
+    document.addEventListener('click', (event) => {
+        if (!hub.contains(event.target)) hideSuggestions();
+    });
+
+    quickBox.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-p3m-quick]');
+        if (!button) return;
+        const symbol = button.getAttribute('data-p3m-quick');
+        const asset = QUICK_ASSETS.find((item) => item.symbol === symbol);
+        if (!asset) return;
+        if (searchInput) searchInput.value = asset.symbol;
+        hideSuggestions();
+        loadAsset(asset, { user: true });
+    });
+
+    errorEl.addEventListener('click', (event) => {
+        if (!event.target.closest('[data-p3m-retry]')) return;
+        if (!state.lastAsset) return;
+        ['detail:' + state.lastAsset.id, 'futures:' + state.lastAsset.symbol].forEach((key) => cache.delete(key));
+        loadAsset(state.lastAsset, { user: true, retry: true });
+    });
+
+    // ------------------------------------------------------------------------
+    // Datos
+    // ------------------------------------------------------------------------
+    async function fetchDetail(asset) {
+        const key = 'detail:' + asset.id;
+        const cached = cacheGet(key);
+        if (cached) return cached;
+        const url = cgUrl(`https://api.coingecko.com/api/v3/coins/${encodeURIComponent(asset.id)}?localization=false&tickers=false&market_data=true&community_data=false&developer_data=false&sparkline=false`);
+        const data = await fetchJson(url, 24000);
+        return cacheSet(key, data);
+    }
+
+    async function fetchFutures(symbol) {
+        const pair = `${String(symbol || '').toUpperCase()}USDT`;
+        const key = 'futures:' + pair;
+        const cached = cacheGet(key);
+        if (cached !== null) return cached;
+        let premium = null;
+        try {
+            premium = await fetchJson(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(pair)}`, 12000);
+        } catch (error) {
+            premium = null;
+        }
+        if (!premium || !premium.symbol) {
+            cacheSet(key, null);
+            return null;
+        }
+        const [openInterestResult, tickerResult] = await Promise.allSettled([
+            fetchJson(`https://fapi.binance.com/fapi/v1/openInterest?symbol=${encodeURIComponent(pair)}`, 12000),
+            fetchJson(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(pair)}`, 12000)
+        ]);
+        const openInterest = openInterestResult.status === 'fulfilled' ? openInterestResult.value : null;
+        const ticker = tickerResult.status === 'fulfilled' ? tickerResult.value : null;
+        const data = { premium, openInterest, ticker };
+        cacheSet(key, data);
+        return data;
+    }
+
+    async function loadAsset(asset, options = {}) {
+        if (!asset || !asset.id || !asset.symbol) return;
+        const symbol = String(asset.symbol).toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (!symbol) return;
+        const requestId = ++state.requestSeq;
+        state.loading = true;
+        state.error = null;
+        state.lastAsset = { id: asset.id, symbol, name: asset.name || symbol };
+        if (options.user) state.userSelected = true;
+        hideError();
+        stopCountdown();
+        setStatus(`Cargando ficha de ${symbol}…`, '#f59e0b');
+        if (bodyEl) bodyEl.innerHTML = `<div class="p3m-loading"><span class="p3m-spinner"></span> Cargando ${esc(symbol)} desde CoinGecko…</div>`;
+        paintQuick();
+
+        try {
+            const [detailResult, futuresResult] = await Promise.allSettled([
+                fetchDetail(asset),
+                fetchFutures(symbol)
+            ]);
+            if (requestId !== state.requestSeq) return;
+            if (detailResult.status !== 'fulfilled' || !detailResult.value) {
+                throw detailResult.reason || new Error('CoinGecko no devolvió la ficha del activo');
+            }
+            const detail = detailResult.value;
+            state.detail = detail;
+            state.futures = futuresResult.status === 'fulfilled' ? futuresResult.value : null;
+            state.loading = false;
+            state.tab = 'spot';
+            state.tagsExpanded = false;
+            state.current = {
+                id: asset.id,
+                symbol,
+                name: detail.name || asset.name || symbol,
+                image: detail.image && (detail.image.small || detail.image.large) ? (detail.image.small || detail.image.large) : '',
+                rank: detail.market_cap_rank
+            };
+            renderAll();
+            const price = num(detail.market_data && detail.market_data.current_price && detail.market_data.current_price.usd);
+            const active = {
+                id: asset.id,
+                symbol,
+                binancePair: `${symbol}USDT`,
+                name: state.current.name,
+                price
+            };
+            syncAllPanel3Tools(active);
+            const updated = detail.last_updated ? fmtTime(detail.last_updated) : fmtTime(Date.now());
+            setStatus(`CoinGecko · ${updated}${state.futures ? ' · Binance Futures' : ''}`, '#10b981');
+            hideError();
+            paintQuick();
+        } catch (error) {
+            if (requestId !== state.requestSeq) return;
+            state.loading = false;
+            state.error = error;
+            const human = humanizeError(error, symbol);
+            setStatus(`Error al cargar ${symbol}`, '#ef4444');
+            showError(human);
+            if (bodyEl) {
+                bodyEl.innerHTML = `<div class="p3m-notice">La ficha maestra no está disponible ahora mismo. Las herramientas inferiores del Panel 03 siguen funcionando.<br /><br />Pulsa Reintentar para volver a consultar CoinGecko.</div>`;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Sincronización con el Panel 03
+    // ------------------------------------------------------------------------
+    function syncAllPanel3Tools(asset) {
+        const payload = {
+            id: asset.id,
+            symbol: asset.symbol,
+            binancePair: asset.binancePair,
+            name: asset.name,
+            price: asset.price
+        };
+        window.Panel3ActiveAsset = payload;
+        window.dispatchEvent(new CustomEvent('panel3:assetChanged', { detail: payload }));
+
+        const tokenInput = document.getElementById('token-search-input');
+        if (tokenInput) tokenInput.value = asset.symbol;
+        const studioInput = document.getElementById('tcs-search-input');
+        if (studioInput) studioInput.value = asset.symbol;
+
+        const trySearch = (attempt = 0) => {
+            if (window.CryptoIntelPhase3 && typeof window.CryptoIntelPhase3.searchAsset === 'function') {
+                try {
+                    Promise.resolve(window.CryptoIntelPhase3.searchAsset(asset.symbol)).catch(() => {});
+                } catch (error) { /* la búsqueda existente ya avisa */ }
+                return;
+            }
+            if (attempt < 10) {
+                window.setTimeout(() => trySearch(attempt + 1), 250);
+                return;
+            }
+            const form = document.getElementById('token-search-form');
+            if (form && typeof form.requestSubmit === 'function') form.requestSubmit();
+        };
+        trySearch();
+
+        const tryStudio = (attempt = 0) => {
+            if (typeof window.loadAssetInTripleChart === 'function') {
+                try { window.loadAssetInTripleChart(asset.symbol); } catch (error) { /* studio no disponible */ }
+                return;
+            }
+            if (attempt < 10) window.setTimeout(() => tryStudio(attempt + 1), 250);
+        };
+        tryStudio();
+    }
+
+    function ensurePanelInitialLoad() {
+        if (!panel.classList.contains('is-active')) return;
+        if (state.current || state.loading || state.initialAttempted || state.userSelected) return;
+        state.initialAttempted = true;
+        const btc = QUICK_ASSETS[0];
+        if (searchInput) searchInput.value = btc.symbol;
+        loadAsset(btc, { initial: true });
+    }
+
+    window.addEventListener('hashchange', () => window.setTimeout(ensurePanelInitialLoad, 120));
+    if (typeof MutationObserver === 'function') {
+        const observer = new MutationObserver(() => {
+            if (panel.classList.contains('is-active')) ensurePanelInitialLoad();
+        });
+        observer.observe(panel, { attributes: true, attributeFilter: ['class'] });
+    }
+    window.setTimeout(ensurePanelInitialLoad, 650);
+
+    // ------------------------------------------------------------------------
+    // Render
+    // ------------------------------------------------------------------------
+    function renderAll() {
+        if (!state.detail || !bodyEl) return;
+        const detail = state.detail;
+        const md = detail.market_data || {};
+        const price = num(md.current_price && md.current_price.usd);
+        const symbol = String((detail.symbol || (state.current && state.current.symbol) || '')).toUpperCase();
+        const logo = state.current && state.current.image;
+        const rank = num(detail.market_cap_rank);
+        const change24 = num(md.price_change_percentage_24h);
+
+        bodyEl.innerHTML = `
+            <div class="p3m-grid">
+                <div class="p3m-left">
+                    <div class="p3m-asset-head">
+                        ${logo ? `<img class="p3m-asset-logo" src="${esc(logo)}" alt="" />` : `<span class="p3m-asset-logo-fallback">${esc(symbol.slice(0, 1) || '?')}</span>`}
+                        <div>
+                            <div class="p3m-asset-name-row">
+                                <h4 class="p3m-asset-name">${esc(detail.name || symbol)}</h4>
+                                <span class="p3m-asset-symbol">${esc(symbol)}</span>
+                                ${rank != null ? `<span class="p3m-rank">#${rank}</span>` : ''}
+                            </div>
+                            <div class="p3m-price-row">
+                                <strong class="p3m-price">${esc(fmtPrice(price))}</strong>
+                                <span class="p3m-change" style="color:${pctColor(change24)};">${esc(fmtPct(change24))} 24H</span>
+                            </div>
+                        </div>
+                        <div class="p3m-asset-meta">CoinGecko<br />${esc(fmtTime(detail.last_updated))}</div>
+                    </div>
+                    <div id="p3m-tabs"></div>
+                    <div id="p3m-tab-content"></div>
+                    <div class="p3m-panel">
+                        <h4>🔗 Enlaces oficiales</h4>
+                        <div id="p3m-links"></div>
+                    </div>
+                </div>
+                <div class="p3m-right">
+                    <div class="p3m-panel">
+                        <h4>💱 Conversor ${esc(symbol)} / USD</h4>
+                        <div id="p3m-converter"></div>
+                    </div>
+                    <div class="p3m-panel">
+                        <h4>📈 Rendimiento de precio</h4>
+                        <div id="p3m-performance"></div>
+                    </div>
+                    <div class="p3m-panel">
+                        <h4>🏷️ Etiquetas</h4>
+                        <div id="p3m-tags"></div>
+                    </div>
+                    <div class="p3m-panel">
+                        <h4>📖 Acerca de ${esc(detail.name || symbol)}</h4>
+                        <div id="p3m-about"></div>
+                    </div>
+                </div>
+            </div>
+        `;
+        renderTabs();
+        renderLinks();
+        renderConverter();
+        renderPerformance();
+        renderTags();
+        renderAbout();
+    }
+
+    function renderTabs() {
+        const tabs = document.getElementById('p3m-tabs');
+        if (!tabs) return;
+        tabs.className = 'p3m-tabs';
+        tabs.innerHTML = `
+            <button type="button" class="p3m-tab ${state.tab === 'spot' ? 'is-active' : ''}" data-p3m-tab="spot">Spot</button>
+            <button type="button" class="p3m-tab ${state.tab === 'futures' ? 'is-active' : ''}" data-p3m-tab="futures">Derivados</button>
+        `;
+        renderTabContent();
+    }
+
+    function kvRow(label, value, sub) {
+        return `<div class="p3m-kv"><span class="p3m-kv-label">${esc(label)}</span><span class="p3m-kv-value">${value}${sub ? `<small>${sub}</small>` : ''}</span></div>`;
+    }
+
+    function supplyRing(pct) {
+        const safe = clamp(pct, 0, 100);
+        const circumference = 2 * Math.PI * 12;
+        const dash = (safe / 100) * circumference;
+        return `<span class="p3m-supply"><svg viewBox="0 0 28 28" width="28" height="28" aria-hidden="true"><circle cx="14" cy="14" r="12" fill="none" stroke="#1f2937" stroke-width="3"></circle><circle cx="14" cy="14" r="12" fill="none" stroke="#f59e0b" stroke-width="3" stroke-dasharray="${dash.toFixed(2)} ${circumference.toFixed(2)}" stroke-linecap="round" transform="rotate(-90 14 14)"></circle></svg><span>${safe.toFixed(1)}%</span></span>`;
+    }
+
+    function renderTabContent() {
+        const box = document.getElementById('p3m-tab-content');
+        if (!box || !state.detail) return;
+        const detail = state.detail;
+        const md = detail.market_data || {};
+        const symbol = String((detail.symbol || (state.current && state.current.symbol) || '')).toUpperCase();
+        if (state.tab === 'futures') {
+            const futures = state.futures;
+            if (!futures || !futures.premium) {
+                box.innerHTML = '<div class="p3m-notice">Sin mercado de futuros perpetuos detectado en Binance.<br />La ficha spot sigue disponible en la pestaña Spot.</div>';
+                stopCountdown();
+                return;
+            }
+            const premium = futures.premium || {};
+            const oi = futures.openInterest || {};
+            const ticker = futures.ticker || {};
+            const mark = num(premium.markPrice) || num(ticker.lastPrice);
+            const index = num(premium.indexPrice);
+            const funding = num(premium.lastFundingRate);
+            const oiCoins = num(oi.openInterest);
+            const oiUsd = oiCoins != null && mark != null ? oiCoins * mark : null;
+            const spread = mark != null && index != null && index !== 0 ? ((mark / index) - 1) * 100 : null;
+            box.innerHTML = `
+                <div class="p3m-panel">
+                    <h4>⚡ Derivados · Binance Futures</h4>
+                    ${kvRow('Open Interest', oiCoins != null ? `${esc(fmtNumber(oiCoins))} ${esc(symbol)}` : 'N/D', oiUsd != null ? esc(fmtUsd(oiUsd)) : 'USD no disponible')}
+                    ${kvRow('Funding Rate', funding != null ? `<span style="color:${funding >= 0 ? '#ef4444' : '#10b981'};">${esc(fmtPct(funding * 100, 4))}</span>` : 'N/D', funding != null ? `Próximo cobro en <span id="p3m-countdown">${esc(countdownText(premium.nextFundingTime))}</span>` : 'Sin datos')}
+                    ${kvRow('Volumen Futuros (24h)', ticker.quoteVolume != null ? esc(fmtUsd(ticker.quoteVolume)) : 'N/D', 'Binance USDT-M')}
+                    ${kvRow('Mark Price', mark != null ? esc(fmtPrice(mark)) : 'N/D', index != null ? `Índice ${esc(fmtPrice(index))} · spread ${esc(fmtPct(spread))}` : 'Índice no disponible')}
+                </div>
+            `;
+            startCountdown(premium.nextFundingTime);
+            return;
+        }
+        stopCountdown();
+        const marketCap = num(md.market_cap && md.market_cap.usd);
+        const volume = num(md.total_volume && md.total_volume.usd);
+        const fdv = num(md.fully_diluted_valuation && md.fully_diluted_valuation.usd);
+        const volMcap = marketCap && marketCap > 0 && volume != null ? (volume / marketCap) * 100 : null;
+        const circulating = num(md.circulating_supply);
+        const total = num(md.total_supply);
+        const max = num(md.max_supply);
+        const supplyPct = circulating != null && max != null && max > 0 ? (circulating / max) * 100 : null;
+        const marketCapChange = num(md.market_cap_change_percentage_24h);
+        box.innerHTML = `
+            <div class="p3m-panel">
+                <h4>📊 Métricas Spot</h4>
+                ${kvRow('Market cap', esc(fmtUsd(marketCap)), marketCapChange != null ? `<span style="color:${pctColor(marketCapChange)};">${esc(fmtPct(marketCapChange))} 24h</span>` : '')}
+                ${kvRow('Volume (24h)', esc(fmtUsd(volume)), 'Volumen negociado')}
+                ${kvRow('Vol / Mkt Cap (24h)', volMcap != null ? `${volMcap.toFixed(2)}%` : 'N/D', 'Liquidez relativa')}
+                ${kvRow('FDV', esc(fmtUsd(fdv)), 'Fully Diluted Valuation')}
+                ${kvRow('Circulating supply', circulating != null ? `${esc(fmtNumber(circulating))} ${esc(symbol)}` : 'N/D', supplyPct != null ? supplyRing(supplyPct) + ' emitido' : (max == null ? 'Sin max supply' : ''))}
+                ${kvRow('Total supply', total != null ? `${esc(fmtNumber(total))} ${esc(symbol)}` : 'N/D', '')}
+                ${kvRow('Max. supply', max != null ? `${esc(fmtNumber(max))} ${esc(symbol)}` : '∞', max == null ? 'Sin límite máximo' : '')}
+            </div>
+        `;
+    }
+
+    function renderLinks() {
+        const box = document.getElementById('p3m-links');
+        if (!box || !state.detail) return;
+        const links = state.detail.links || {};
+        const chips = [];
+        const add = (label, url) => {
+            const safe = safeUrl(url);
+            if (safe) chips.push(`<a class="p3m-link" href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${esc(label)} ↗</a>`);
+        };
+        const homepage = Array.isArray(links.homepage) ? links.homepage.find(Boolean) : links.homepage;
+        add('Website', homepage);
+        add('Whitepaper', links.whitepaper);
+        const explorer = Array.isArray(links.blockchain_site) ? links.blockchain_site.find(Boolean) : links.blockchain_site;
+        add('Explorer', explorer);
+        const github = Array.isArray(links.repos_url && links.repos_url.github) ? links.repos_url.github.find(Boolean) : (links.repos_url && links.repos_url.github);
+        add('GitHub', github);
+        add('Reddit', links.subreddit_url);
+        if (links.twitter_screen_name) add('X', `https://x.com/${encodeURIComponent(links.twitter_screen_name)}`);
+        box.innerHTML = chips.length ? chips.join('') : '<div class="p3m-muted">Sin enlaces oficiales disponibles.</div>';
+    }
+
+    function renderConverter() {
+        const box = document.getElementById('p3m-converter');
+        if (!box || !state.detail) return;
+        const md = state.detail.market_data || {};
+        const price = num(md.current_price && md.current_price.usd);
+        const symbol = String((state.detail.symbol || (state.current && state.current.symbol) || '')).toUpperCase();
+        if (price == null || price <= 0) {
+            box.innerHTML = '<div class="p3m-muted">Precio no disponible para el conversor.</div>';
+            return;
+        }
+        const priceText = price.toLocaleString('en-US', { maximumFractionDigits: 8 });
+        box.innerHTML = `
+            <div class="p3m-converter">
+                <div class="p3m-conv-row">
+                    <div class="p3m-conv-field">
+                        <label for="p3m-conv-sym">${esc(symbol)}</label>
+                        <input id="p3m-conv-sym" class="p3m-conv-input" type="text" inputmode="decimal" value="1" />
+                    </div>
+                    <div class="p3m-conv-eq">⇄</div>
+                    <div class="p3m-conv-field">
+                        <label for="p3m-conv-usd">USD</label>
+                        <input id="p3m-conv-usd" class="p3m-conv-input" type="text" inputmode="decimal" value="${priceText}" />
+                    </div>
+                </div>
+                <div class="p3m-conv-note">1 ${esc(symbol)} = ${esc(fmtPrice(price))} · conversión instantánea</div>
+            </div>
+        `;
+    }
+
+    function renderPerformance() {
+        const box = document.getElementById('p3m-performance');
+        if (!box || !state.detail) return;
+        const md = state.detail.market_data || {};
+        const price = num(md.current_price && md.current_price.usd);
+        const low = num(md.low_24h && md.low_24h.usd);
+        const high = num(md.high_24h && md.high_24h.usd);
+        const ath = num(md.ath && md.ath.usd);
+        const atl = num(md.atl && md.atl.usd);
+        const athDate = md.ath_date && md.ath_date.usd;
+        const atlDate = md.atl_date && md.atl_date.usd;
+        const position = price != null && low != null && high != null && high > low ? clamp(((price - low) / (high - low)) * 100, 0, 100) : null;
+        const athDrop = price != null && ath != null && ath > 0 ? ((price / ath) - 1) * 100 : null;
+        const atlRise = price != null && atl != null && atl > 0 ? ((price / atl) - 1) * 100 : null;
+        box.innerHTML = `
+            <div class="p3m-range-labels"><span>Low ${esc(fmtPrice(low))}</span><span>High ${esc(fmtPrice(high))}</span></div>
+            <div class="p3m-range-track">${position != null ? `<span style="left:${position.toFixed(1)}%;"></span>` : ''}</div>
+            <div class="p3m-tagline">${position != null ? `El precio está en el ${position.toFixed(1)}% del rango de 24h.` : 'Rango 24h no disponible.'}</div>
+            <div style="margin-top:8px;">
+                <div class="p3m-perf-row"><span>ATH · ${esc(fmtDate(athDate))}</span><strong>${esc(fmtPrice(ath))} <span style="color:#ef4444;">${esc(fmtPct(athDrop))}</span></strong></div>
+                <div class="p3m-perf-row"><span>ATL · ${esc(fmtDate(atlDate))}</span><strong>${esc(fmtPrice(atl))} <span style="color:#10b981;">${esc(fmtPct(atlRise))}</span></strong></div>
+            </div>
+        `;
+    }
+
+    function renderTags() {
+        const box = document.getElementById('p3m-tags');
+        if (!box || !state.detail) return;
+        const categories = Array.isArray(state.detail.categories)
+            ? state.detail.categories.filter((item) => typeof item === 'string' && item.trim())
+            : [];
+        if (!categories.length) {
+            box.innerHTML = '<div class="p3m-muted">Sin categorías disponibles.</div>';
+            return;
+        }
+        const visible = state.tagsExpanded ? categories : categories.slice(0, 5);
+        box.innerHTML = `
+            <div class="p3m-tags">
+                ${visible.map((tag) => `<span class="p3m-tag">${esc(tag)}</span>`).join('')}
+                ${categories.length > 5 ? `<button type="button" class="p3m-tags-toggle" data-p3m-tags-toggle>${state.tagsExpanded ? 'Ver menos' : `Ver todas (${categories.length})`}</button>` : ''}
+            </div>
+        `;
+    }
+
+    function renderAbout() {
+        const box = document.getElementById('p3m-about');
+        if (!box || !state.detail) return;
+        const description = state.detail.description || {};
+        const text = stripHtml(description.en || description.es || '');
+        if (!text) {
+            box.innerHTML = '<div class="p3m-muted">Sin descripción disponible.</div>';
+            return;
+        }
+        box.innerHTML = `<details class="p3m-about"><summary>Acerca de ${esc(state.detail.name || (state.current && state.current.name) || '')}</summary><div class="p3m-about-text">${esc(text)}</div></details>`;
+    }
+
+    // ------------------------------------------------------------------------
+    // Eventos de la ficha
+    // ------------------------------------------------------------------------
+    hub.addEventListener('click', (event) => {
+        const tab = event.target.closest('[data-p3m-tab]');
+        if (tab) {
+            const value = tab.getAttribute('data-p3m-tab');
+            if (value === 'spot' || value === 'futures') {
+                state.tab = value;
+                renderTabs();
+            }
+            return;
+        }
+        const tags = event.target.closest('[data-p3m-tags-toggle]');
+        if (tags) {
+            state.tagsExpanded = !state.tagsExpanded;
+            renderTags();
+        }
+    });
+
+    hub.addEventListener('input', (event) => {
+        const target = event.target;
+        if (!target || !state.detail) return;
+        const md = state.detail.market_data || {};
+        const price = num(md.current_price && md.current_price.usd);
+        if (price == null) return;
+        if (target.id === 'p3m-conv-sym') {
+            const amount = num(String(target.value).replace(/,/g, ''));
+            const usd = document.getElementById('p3m-conv-usd');
+            if (usd) usd.value = amount == null ? '' : (amount * price).toLocaleString('en-US', { maximumFractionDigits: 2 });
+        } else if (target.id === 'p3m-conv-usd') {
+            const usd = num(String(target.value).replace(/,/g, ''));
+            const sym = document.getElementById('p3m-conv-sym');
+            if (sym) sym.value = usd == null ? '' : (usd / price).toLocaleString('en-US', { maximumFractionDigits: 8 });
+        }
+    });
+
+    // Arranque
+    setStatus('Cargando Bitcoin por defecto…', '#f59e0b');
+    paintQuick();
 })();
