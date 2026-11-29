@@ -30692,3 +30692,30 @@
     `;
     document.head.appendChild(style);
 })();
+
+// ============================================================================
+// LIMPIEZA DEL DOCK · QUITAR ACCESOS DUPLICADOS DE PANELES
+// SMC, Manual, Portafolio Quant, DeFi & Yields y Reglas de Oro ya tienen
+// panel/pestaña propia. Se ocultan sus botones del dock para no duplicar.
+// ============================================================================
+(function initDockDuplicateCleanup() {
+    'use strict';
+
+    const STYLE_ID = 'dock-duplicate-cleanup-style';
+    if (document.getElementById(STYLE_ID)) return;
+
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        #dock-open-smc,
+        #dock-btn-manual,
+        #dock-btn-portfolio,
+        #dock-btn-panel8,
+        #dock-btn-panel7,
+        #btn-open-panel7-fallback,
+        #btn-open-panel8-fallback {
+            display: none !important;
+        }
+    `;
+    document.head.appendChild(style);
+})();
