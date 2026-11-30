@@ -5833,7 +5833,16 @@
       walletAssetView.hideDust = Boolean(event.target.checked);
       if (phase3State.currentWallet) renderWalletTokenPortfolio(phase3State.currentWallet);
     });
+    byId('wallet-token-hide-danger')?.addEventListener('change', (event) => {
+      walletAssetView.hideDanger = Boolean(event.target.checked);
+      if (phase3State.currentWallet) renderWalletTokenPortfolio(phase3State.currentWallet);
+    });
     byId('wallet-token-body')?.addEventListener('click', async (event) => {
+      const securityBadge = event.target.closest('[data-sec-badge]');
+      if (securityBadge) {
+        event.preventDefault();
+        return;
+      }
       const button = event.target.closest('[data-copy-contract]');
       if (!button) return;
       const contract = button.getAttribute('data-copy-contract') || '';
@@ -6173,7 +6182,7 @@
 
   let walletIndexerCache = null;
   let walletNativePriceCache = { at: 0, map: {} };
-  const walletAssetView = { walletId: '', search: '', hideDust: false };
+  const walletAssetView = { walletId: '', search: '', hideDust: false, hideDanger: false };
 
   const walletSleep = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
@@ -7541,10 +7550,168 @@
     return haystack.includes(query);
   }
 
-  function walletAssetVisible(asset, hideDust) {
+  function walletAssetVisible(asset, hideDust, hideDanger) {
+    if (hideDanger && asset.security && asset.security.level === 'danger') return false;
     if (!hideDust) return true;
     if (asset.isSpam) return false;
     return !(Number.isFinite(asset.valueUsd) && asset.valueUsd < 0.01);
+  }
+
+  function walletSecuritySupported(network) {
+    return ['eth', 'bnb', 'base', 'arbitrum', 'sol', 'sui'].includes(network);
+  }
+
+  function attachCachedWalletSecurity(wallet) {
+    const engine = window.CryptoSecurityEngine;
+    if (!engine || !wallet || !walletSecuritySupported(wallet.network)) return;
+    (wallet.assets || []).forEach((asset) => {
+      if (asset.isNative || !asset.contract || asset.security) return;
+      const cached = engine.getCached(wallet.network, asset.contract);
+      if (cached) asset.security = cached;
+    });
+  }
+
+  function scheduleWalletSecurityAudit(wallet) {
+    const engine = window.CryptoSecurityEngine;
+    if (!engine || !wallet || !walletSecuritySupported(wallet.network)) return;
+    if (wallet._securityRunning) return;
+    const pending = (wallet.assets || []).filter((asset) => !asset.isNative && asset.contract && !asset.security);
+    if (!pending.length) return;
+    const max = wallet.network === 'sol' ? 12 : (wallet.network === 'sui' ? 15 : 60);
+    const sorted = pending
+      .slice()
+      .sort((a, b) => (Number(b.valueUsd) || 0) - (Number(a.valueUsd) || 0));
+    const targets = sorted.slice(0, max);
+    const deferred = sorted.slice(max);
+    wallet._securityRunning = true;
+    window.setTimeout(async () => {
+      try {
+        if (wallet.network === 'sol') {
+          let cursor = 0;
+          const worker = async () => {
+            while (cursor < targets.length) {
+              const asset = targets[cursor];
+              cursor += 1;
+              asset.security = await engine.auditToken('sol', asset.contract);
+              if (phase3State.currentWallet && phase3State.currentWallet.id === wallet.id) {
+                renderWalletTokenPortfolio(phase3State.currentWallet);
+              }
+            }
+          };
+          await Promise.all([worker(), worker(), worker()]);
+        } else if (wallet.network === 'sui') {
+          let cursor = 0;
+          const worker = async () => {
+            while (cursor < targets.length) {
+              const asset = targets[cursor];
+              cursor += 1;
+              asset.security = await engine.auditToken('sui', asset.contract);
+            }
+          };
+          await Promise.all([worker(), worker(), worker()]);
+        } else {
+          const results = await engine.scanEvm(wallet.network, targets.map((asset) => asset.contract));
+          targets.forEach((asset) => {
+            const result = results[String(asset.contract).toLowerCase()];
+            if (result) asset.security = result;
+          });
+        }
+      } catch (error) {
+        // Una caída de GoPlus/RugCheck nunca debe romper la tabla.
+      }
+      deferred.forEach((asset) => {
+        if (asset.security) return;
+        asset.security = engine && engine.cacheUnknown
+          ? engine.cacheUnknown(wallet.network, asset.contract, 'Auditoría diferida por límite de lote')
+          : {
+              key: `${wallet.network}:${asset.contract}`,
+              network: wallet.network,
+              contract: asset.contract,
+              level: 'unknown',
+              label: 'N/D',
+              icon: '⚪',
+              color: '#9ca3af',
+              summary: 'Auditoría diferida por límite de lote',
+              flags: ['Auditoría diferida por límite de lote'],
+              flagDetails: [{ text: 'Auditoría diferida por límite de lote', level: 'info' }],
+              details: { available: false, reason: 'Auditoría diferida por límite de lote' },
+              source: '—',
+              updatedAt: Date.now()
+            };
+      });
+      wallet._securityRunning = false;
+      wallet._securityAuditedAt = Date.now();
+      if (phase3State.currentWallet && phase3State.currentWallet.id === wallet.id) {
+        renderWalletTokenPortfolio(phase3State.currentWallet);
+      }
+    }, 250);
+  }
+
+  function walletAssetSecurityCell(asset, wallet) {
+    if (asset.isNative || !asset.contract || !walletSecuritySupported(wallet.network)) {
+      return '<span class="sec-badge sec-unknown" title="Moneda nativa o red sin auditoría externa">⚪ N/D</span>';
+    }
+    const engine = window.CryptoSecurityEngine;
+    if (!asset.security) {
+      return '<span class="sec-badge sec-pending" title="Auditoría en segundo plano">⏳ Auditando…</span>';
+    }
+    const links = engine ? engine.getExternalAuditLinks(wallet.network, asset.contract) : null;
+    const bubble = links && links.bubblemaps
+      ? `<a class="sec-bubble" href="${escapeHtml(links.bubblemaps)}" target="_blank" rel="noopener noreferrer" title="Ver holders en Bubblemaps">🫧</a>`
+      : '';
+    const badge = engine
+      ? engine.badgeHtml(asset.security)
+      : '<span class="sec-badge sec-unknown">⚪ N/D</span>';
+    return `<div class="sec-cell">${badge}${bubble}</div>`;
+  }
+
+  function renderWalletReputationBanner(wallet) {
+    const banner = byId('wallet-security-banner');
+    if (!banner) return;
+    if (!wallet || !['eth', 'bnb', 'base', 'arbitrum'].includes(wallet.network)) {
+      banner.hidden = true;
+      banner.innerHTML = '';
+      return;
+    }
+    const security = wallet.walletSecurity;
+    banner.hidden = false;
+    if (!security) {
+      banner.className = 'wallet-security-banner is-pending';
+      banner.innerHTML = '🛡️ Consultando reputación de la wallet en GoPlus…';
+      return;
+    }
+    if (security.malicious) {
+      banner.className = 'wallet-security-banner is-danger';
+      const flags = Array.isArray(security.flags) && security.flags.length ? ` · ${escapeHtml(security.flags.join(', '))}` : '';
+      banner.innerHTML = `🚨 <strong>Alerta GoPlus:</strong> Esta dirección registra actividad maliciosa / phishing${flags}`;
+    } else if (security.level === 'safe') {
+      banner.className = 'wallet-security-banner is-safe';
+      banner.innerHTML = '🛡️ Wallet Sin Alertas';
+    } else {
+      banner.className = 'wallet-security-banner is-neutral';
+      banner.innerHTML = '⚪ Sin datos de reputación GoPlus para esta wallet';
+    }
+  }
+
+  function ensureWalletReputation(wallet) {
+    if (!wallet || wallet._repRunning || wallet.walletSecurity) return;
+    if (!['eth', 'bnb', 'base', 'arbitrum'].includes(wallet.network)) return;
+    const engine = window.CryptoSecurityEngine;
+    if (!engine) return;
+    wallet._repRunning = true;
+    engine.auditWalletAddress(wallet.network, wallet.address)
+      .then((result) => {
+        wallet.walletSecurity = result || { level: 'unknown', flags: [], malicious: false };
+        wallet._repRunning = false;
+        if (phase3State.currentWallet && phase3State.currentWallet.id === wallet.id) {
+          renderWalletReputationBanner(wallet);
+        }
+      })
+      .catch(() => {
+        wallet._repRunning = false;
+        wallet.walletSecurity = { level: 'unknown', flags: [], malicious: false };
+        renderWalletReputationBanner(wallet);
+      });
   }
 
   function walletAssetIdentityCell(asset) {
@@ -7566,6 +7733,7 @@
     if (!body || !wallet) return;
     const config = WALLET_CHAINS[wallet.network] || {};
     const assets = Array.isArray(wallet.assets) ? wallet.assets : [];
+    attachCachedWalletSecurity(wallet);
     const totalUsd = assets.reduce((sum, asset) => sum + (Number.isFinite(asset.valueUsd) ? asset.valueUsd : 0), 0);
     const walletId = wallet.id || `${wallet.network}:${wallet.address}`;
 
@@ -7578,13 +7746,14 @@
 
     const query = walletAssetView.search;
     const hideDust = walletAssetView.hideDust;
+    const hideDanger = walletAssetView.hideDanger;
     const sorted = assets.slice().sort((a, b) => {
       const valueA = Number.isFinite(a.valueUsd) ? a.valueUsd : -1;
       const valueB = Number.isFinite(b.valueUsd) ? b.valueUsd : -1;
       if (valueB !== valueA) return valueB - valueA;
       return (b.balance || 0) - (a.balance || 0);
     });
-    const visible = sorted.filter((asset) => walletAssetMatches(asset, query) && walletAssetVisible(asset, hideDust));
+    const visible = sorted.filter((asset) => walletAssetMatches(asset, query) && walletAssetVisible(asset, hideDust, hideDanger));
 
     setText('wallet-token-summary', `${config.label || wallet.chainName || 'Red'} · ${assets.length} activo${assets.length === 1 ? '' : 's'} detectado${assets.length === 1 ? '' : 's'}`);
     setText('wallet-token-chain', totalUsd > 0
@@ -7610,16 +7779,18 @@
     } else {
       status = '🟢 Descubrimiento dinámico sin API key · precios nativos Binance y tokens vía DEX Screener.';
     }
-    setText('wallet-token-status', `${status} Cada saldo se compara con la instantánea local y dispara 🚨 Whale Alert cuando cambia.`);
+    const auditScope = wallet.network === 'sol' ? 'top 12 por valor' : (wallet.network === 'sui' ? 'top 15 por valor' : 'GoPlus por lotes');
+    setText('wallet-token-status', `${status} 🛡️ Auditoría ${auditScope} en segundo plano · cada saldo compara con la instantánea local y dispara 🚨 Whale Alert cuando cambia.`);
+    scheduleWalletSecurityAudit(wallet);
 
     if (!assets.length) {
-      body.innerHTML = '<tr class="placeholder-row"><td colspan="7"><div class="table-empty compact"><span class="empty-icon"><i data-lucide="coins"></i></span><div><strong>Sin activos detectados</strong><span>La wallet no tiene saldo ni tokens en esta red, o el RPC no devolvió datos.</span></div></div></td></tr>';
+      body.innerHTML = '<tr class="placeholder-row"><td colspan="8"><div class="table-empty compact"><span class="empty-icon"><i data-lucide="coins"></i></span><div><strong>Sin activos detectados</strong><span>La wallet no tiene saldo ni tokens en esta red, o el RPC no devolvió datos.</span></div></div></td></tr>';
       refreshIcons();
       return;
     }
 
     if (!visible.length) {
-      body.innerHTML = `<tr class="placeholder-row"><td colspan="7"><div class="table-empty compact"><span class="empty-icon"><i data-lucide="search"></i></span><div><strong>Ningún activo coincide</strong><span>${hideDust ? 'El filtro de polvo/spam está activo. ' : ''}Prueba con otro nombre, ticker o contrato.</span></div></div></td></tr>`;
+      body.innerHTML = `<tr class="placeholder-row"><td colspan="8"><div class="table-empty compact"><span class="empty-icon"><i data-lucide="search"></i></span><div><strong>Ningún activo coincide</strong><span>${hideDust ? 'El filtro de polvo/spam está activo. ' : ''}${hideDanger ? 'El filtro de honeypots/peligro está activo. ' : ''}Prueba con otro nombre, ticker o contrato.</span></div></div></td></tr>`;
       refreshIcons();
       return;
     }
@@ -7640,6 +7811,7 @@
         <td style="color:#6b7280;">${index + 1}</td>
         <td>${walletAssetIdentityCell(asset)}</td>
         <td>${walletAssetContractCell(asset)}</td>
+        <td>${walletAssetSecurityCell(asset, wallet)}</td>
         <td class="wallet-asset-amount">${escapeHtml(formatWalletTokenAmount(asset.balance))}${unconfirmed}</td>
         <td>${priceLabel}</td>
         <td><strong style="color:#e5e7eb;">${usdLabel}</strong></td>
@@ -7742,6 +7914,8 @@
       status.className = wallet.error ? 'is-error' : '';
       status.innerHTML = `<span class="live-dot"></span> ${wallet.error ? 'Error de consulta' : wallet.price == null ? 'Saldo leído · precio no disponible' : 'Consulta correcta'}`;
     }
+    renderWalletReputationBanner(wallet);
+    ensureWalletReputation(wallet);
     renderWalletTokenPortfolio(wallet);
     refreshIcons();
     document.dispatchEvent(new CustomEvent('crypto:intel:wallet-updated', {
@@ -15887,11 +16061,68 @@
                     #p6-alpha-rules summary::-webkit-details-marker { display:none; }
                     #p6-alpha-rules summary::before { content:'▸ '; color:#f59e0b; }
                     #p6-alpha-rules[open] summary::before { content:'▾ '; }
+                    .p6-sec-scan { background:#151924; border:1px solid #1f2937; border-radius:8px; padding:9px 10px; margin-bottom:10px; }
+                    .p6-sec-head { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; margin-bottom:7px; }
+                    .p6-sec-head strong { color:#10b981; font-size:12px; }
+                    .p6-sec-head span { color:#6b7280; font-size:9px; }
+                    .p6-sec-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+                    .p6-sec-select, .p6-sec-input { background:#0b0e14; border:1px solid #374151; color:#fff; border-radius:6px; padding:6px 8px; font-size:10px; }
+                    .p6-sec-input { flex:1; min-width:210px; }
+                    .p6-sec-btn { background:#10b981; color:#000; border:1px solid #10b981; border-radius:6px; padding:6px 11px; font-size:10px; font-weight:800; cursor:pointer; }
+                    .p6-sec-clear { background:#1f2937; color:#9ca3af; border:1px solid #374151; border-radius:6px; padding:5px 8px; font-size:10px; cursor:pointer; }
+                    .p6-sec-status { font-size:9px; color:#9ca3af; margin-top:6px; line-height:1.4; }
+                    .p6-sec-card { background:#0b0e14; border:1px solid #1f2937; border-radius:8px; padding:10px; margin-top:8px; }
+                    .p6-sec-card-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; border-bottom:1px solid #1f2937; padding-bottom:7px; margin-bottom:7px; }
+                    .p6-sec-card-head strong { font-size:12px; color:#fff; }
+                    .p6-sec-card-head span { font-size:9px; color:#9ca3af; }
+                    .p6-sec-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:6px; }
+                    .p6-sec-metric { background:#111827; border:1px solid #1f2937; border-radius:6px; padding:6px; }
+                    .p6-sec-metric span { display:block; font-size:8px; color:#9ca3af; text-transform:uppercase; letter-spacing:.03em; }
+                    .p6-sec-metric b { display:block; font-size:11px; color:#e5e7eb; margin-top:2px; }
+                    .p6-sec-flags { display:flex; flex-direction:column; gap:3px; margin-top:7px; }
+                    .p6-sec-flag { font-size:9px; line-height:1.4; border-left:2px solid #374151; padding-left:6px; }
+                    .p6-sec-flag.danger { border-color:#ef4444; color:#fca5a5; }
+                    .p6-sec-flag.warn { border-color:#f59e0b; color:#fcd34d; }
+                    .p6-sec-flag.info { border-color:#3b82f6; color:#93c5fd; }
+                    .p6-sec-links { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+                    .p6-sec-link { font-size:9px; font-weight:700; color:#d1d5db; background:#151924; border:1px solid #374151; border-radius:5px; padding:4px 7px; text-decoration:none; }
+                    .p6-sec-link:hover { border-color:#60a5fa; }
+                    .p6-sec-cell { display:flex; flex-direction:column; gap:3px; min-width:150px; }
+                    .p6-sec-cell-row { display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
+                    .p6-sec-bubble { text-decoration:none; font-size:12px; border:1px solid #374151; background:#151924; border-radius:5px; padding:1px 5px; }
+                    .p6-sec-bubble:hover { border-color:#60a5fa; }
+                    .p6-sec-top10 { font-size:8px; font-weight:700; }
+                    .p6-sec-rug { font-size:8px; font-weight:800; color:#fca5a5; background:rgba(239,68,68,.12); border:1px solid rgba(239,68,68,.45); border-radius:4px; padding:2px 5px; line-height:1.35; }
+                    .p6-sec-audit { background:#1f2937; color:#d1d5db; border:1px solid #374151; border-radius:5px; padding:3px 7px; font-size:9px; font-weight:700; cursor:pointer; }
+                    .p6-sec-audit:hover { border-color:#10b981; color:#6ee7b7; }
+                    .p6-sec-pending { font-size:9px; color:#f59e0b; }
                     @media (max-width: 760px) {
                         #p6-alpha-phase-filters { gap:4px; }
                         .p6-alpha-phase-chip { font-size:9px; padding:3px 7px; }
+                        .p6-sec-input { min-width:150px; }
                     }
                 </style>
+                <div class="p6-sec-scan" id="p6-sec-scan">
+                    <div class="p6-sec-head">
+                        <strong>🔬 Escáner Pre-Compra</strong>
+                        <span>Pega el contrato (CA) y audita antes de comprar.</span>
+                    </div>
+                    <div class="p6-sec-row">
+                        <select id="p6-sec-network" class="p6-sec-select" aria-label="Red del contrato">
+                            <option value="bnb">BSC</option>
+                            <option value="sol">Solana</option>
+                            <option value="eth">Ethereum</option>
+                            <option value="base">Base</option>
+                            <option value="arbitrum">Arbitrum</option>
+                            <option value="sui">Sui</option>
+                        </select>
+                        <input id="p6-sec-ca" class="p6-sec-input" type="text" placeholder="0x… / mint Solana / coinType Sui" spellcheck="false" autocomplete="off">
+                        <button id="p6-sec-audit" class="p6-sec-btn" type="button">🛡️ Auditar Token</button>
+                        <button id="p6-sec-clear" class="p6-sec-clear" type="button" title="Limpiar">✕</button>
+                    </div>
+                    <div id="p6-sec-status" class="p6-sec-status">Autodetección: 0x de 42 = EVM · Base58 = Solana · :: = Sui.</div>
+                    <div id="p6-sec-result"></div>
+                </div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
                     <span id="p6-alpha-session" style="font-size:10px;color:#9ca3af;border:1px solid #374151;border-radius:99px;padding:4px 9px;">🌏 Calculando ventana asiática…</span>
                     <span style="font-size:9px;color:#6b7280;">UTC 22:30–02:30 · 06:30–10:30 UTC+8</span>
@@ -15921,13 +16152,13 @@
                 <div id="p6-alpha-status" style="font-size:11px;color:#9ca3af;margin-bottom:8px;">Pulsa "Escanear" para puntuar cada activo de Binance Alpha, calcular su fase 4H/1H y activar la gestión de salida.</div>
                 <div id="p6-alpha-xray" style="display:none;margin-bottom:10px;"></div>
                 <div style="overflow-x:auto;border:1px solid #1f2937;border-radius:8px;max-height:440px;overflow-y:auto;">
-                    <table style="width:100%;min-width:1180px;border-collapse:collapse;font-size:12px;text-align:left;">
+                    <table style="width:100%;min-width:1320px;border-collapse:collapse;font-size:12px;text-align:left;">
                         <thead style="position:sticky;top:0;background:#151924;color:#9ca3af;border-bottom:1px solid #1f2937;z-index:2;">
                             <tr>
                                 <th style="padding:9px;">#</th><th style="padding:9px;">Activo Alpha</th><th style="padding:9px;">Curva 7d</th>
                                 <th style="padding:9px;">Readiness 100X</th><th style="padding:9px;">Desglose</th>
                                 <th style="padding:9px;">Fase</th><th style="padding:9px;">Gestión</th><th style="padding:9px;">Ciclo</th>
-                                <th style="padding:9px;">Vol. 24h</th><th style="padding:9px;">Análisis</th>
+                                <th style="padding:9px;">🛡️ Seguridad &amp; Insiders</th><th style="padding:9px;">Vol. 24h</th><th style="padding:9px;">Análisis</th>
                             </tr>
                         </thead>
                         <tbody id="p6-alpha-tbody"></tbody>
@@ -16796,7 +17027,7 @@
         }
         const runId = ++alphaScanRunId;
         status.innerHTML = '⏳ Descargando lista Binance Alpha (con sparkline 7d) y puntuando cada activo...';
-        tbody.innerHTML = '<tr><td colspan="10" style="padding:16px;color:#9ca3af;">Cargando y calculando Readiness 100X...</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="11" style="padding:16px;color:#9ca3af;">Cargando y calculando Readiness 100X...</td></tr>';
         try {
             const url = 'https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&category=binance-alpha-spotlight&order=market_cap_desc&per_page=100&page=1&sparkline=true&price_change_percentage=24h,7d,30d';
             const data = await pfFetch(url, 25000);
@@ -16814,7 +17045,7 @@
         } catch (e) {
             if (runId !== alphaScanRunId) return;
             status.innerHTML = `<span style="color:#ef4444;">⚠️ ${esc(e.message)}</span>`;
-            tbody.innerHTML = `<tr><td colspan="10" style="padding:16px;color:#fca5a5;">${esc(e.message)}</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="11" style="padding:16px;color:#fca5a5;">${esc(e.message)}</td></tr>`;
         }
     }
 
@@ -16822,7 +17053,7 @@
         const tbody = document.getElementById('p6-alpha-tbody');
         renderAlphaPhaseFilter();
         if (!alpha100x.length) {
-            tbody.innerHTML = '<tr><td colspan="10" style="padding:14px;color:#9ca3af;">Sin datos. Pulsa Escanear.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="11" style="padding:14px;color:#9ca3af;">Sin datos. Pulsa Escanear.</td></tr>';
             return;
         }
         const visibleRows = alpha100x.filter((row) => {
@@ -16833,7 +17064,7 @@
             return phase.phase === Number(alphaPhaseFilter);
         });
         if (!visibleRows.length) {
-            tbody.innerHTML = '<tr><td colspan="10" style="padding:14px;color:#9ca3af;">No hay activos que cumplan el filtro de fase seleccionado.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="11" style="padding:14px;color:#9ca3af;">No hay activos que cumplan el filtro de fase seleccionado.</td></tr>';
             return;
         }
         tbody.innerHTML = visibleRows.map((row, i) => {
@@ -16874,7 +17105,29 @@
                     + (phase.fundingAlert ? '<div style="font-size:8px;color:#fca5a5;margin-top:2px;">⚠️ Funding Extremo ≠ Piso</div>' : '');
             }
 
-            return `<tr data-p6-alpha90="${esc(c.id)}" style="border-bottom:1px solid #1f2937;background:${r.score >= 75 ? 'rgba(6,78,59,0.18)' : 'transparent'};cursor:pointer;">
+            const sec = row.security;
+            const secLinks = sec ? CryptoSecurityEngine.getExternalAuditLinks(sec.network || row.chain || 'bsc', sec.contract || row.contract) : null;
+            const top10 = sec && sec.details && sec.details.top10Pct != null ? Number(sec.details.top10Pct) : NaN;
+            const phaseNum = phase && phase.available ? phase.phase : null;
+            const rugAlert = Boolean(sec) && [2, 3, 4].includes(phaseNum)
+                && (sec.level === 'danger' || (Number.isFinite(top10) && top10 > 55));
+            let securityCell;
+            if (sec) {
+                securityCell = `<div class="p6-sec-cell">
+                    <div class="p6-sec-cell-row">
+                        ${CryptoSecurityEngine.badgeHtml(sec)}
+                        ${secLinks && secLinks.bubblemaps ? `<a class="p6-sec-bubble" href="${esc(secLinks.bubblemaps)}" target="_blank" rel="noopener noreferrer" title="Ver clusters en Bubblemaps">🫧</a>` : ''}
+                        ${Number.isFinite(top10) ? `<span class="p6-sec-top10" style="color:${top10 > 55 ? '#ef4444' : '#9ca3af'};">Top10 ${top10.toFixed(1)}%</span>` : ''}
+                    </div>
+                    ${rugAlert ? '<div class="p6-sec-rug">⛔ RIESGO RUG / INSIDERS — NO OPERAR SIN REVISAR BUBBLEMAPS</div>' : ''}
+                </div>`;
+            } else if (row._secRunning) {
+                securityCell = '<span class="p6-sec-pending">⏳ Auditando…</span>';
+            } else {
+                securityCell = `<button type="button" class="p6-sec-audit" data-p6-audit-symbol="${esc(c.symbol)}" data-p6-audit-coin="${esc(c.id)}">🔍 Auditar CA</button>`;
+            }
+
+            return `<tr data-p6-alpha90="${esc(c.id)}" style="border-bottom:1px solid #1f2937;background:${r.score >= 75 ? 'rgba(6,78,59,0.18)' : 'transparent'};${rugAlert ? 'box-shadow:inset 3px 0 0 #ef4444;' : ''}cursor:pointer;">
                 <td style="padding:8px;color:#6b7280;">${i + 1}</td>
                 <td style="padding:8px;">
                     <div style="display:flex;align-items:center;gap:8px;">
@@ -16893,10 +17146,222 @@
                 <td style="padding:8px;min-width:150px;">${phaseCell}</td>
                 <td style="padding:8px;min-width:180px;">${managementCell}</td>
                 <td style="padding:8px;min-width:150px;">${cycleCell}</td>
+                <td data-p6-sec-cell style="padding:8px;">${securityCell}</td>
                 <td style="padding:8px;color:#60a5fa;">${fmtUSD(c.total_volume)}</td>
                 <td style="padding:8px;"><button data-p6-alpha90="${esc(c.id)}" style="background:#facc15;color:#000;border:none;padding:4px 9px;border-radius:5px;cursor:pointer;font-size:11px;font-weight:bold;">🔬 90d</button></td>
             </tr>`;
         }).join('');
+        visibleRows.forEach((row) => {
+            if (row.contract && row.chain && !row.security && !row._secRunning) {
+                void ensureAlphaRowSecurity(row);
+            }
+        });
+    }
+
+    const ALPHA_SEC_CHAIN_MAP = {
+        bsc: 'bnb', solana: 'sol', ethereum: 'eth', base: 'base', arbitrum: 'arbitrum', sui: 'sui'
+    };
+
+    async function resolveAlphaContract(symbol) {
+        const clean = String(symbol || '').trim().toUpperCase();
+        if (!clean) return null;
+        try {
+            const data = await pfFetch(`https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(clean)}`, 8000);
+            const pairs = (data && Array.isArray(data.pairs) ? data.pairs : [])
+                .filter((pair) => pair && pair.baseToken && pair.baseToken.address
+                    && String(pair.baseToken.symbol || '').toUpperCase() === clean)
+                .sort((a, b) => (Number(b.liquidity && b.liquidity.usd) || 0) - (Number(a.liquidity && a.liquidity.usd) || 0));
+            if (!pairs.length) return null;
+            const best = pairs[0];
+            const chain = ALPHA_SEC_CHAIN_MAP[String(best.chainId || '').toLowerCase()] || null;
+            return {
+                contract: best.baseToken.address,
+                chain,
+                symbol: best.baseToken.symbol,
+                pair: `${best.baseToken.symbol}/${(best.quoteToken && best.quoteToken.symbol) || '?'}`,
+                liquidity: Number(best.liquidity && best.liquidity.usd) || 0
+            };
+        } catch (error) {
+            return null;
+        }
+    }
+
+    async function ensureAlphaRowSecurity(row) {
+        if (!row || !row.contract || !row.chain || row.security || row._secRunning) return;
+        const engine = window.CryptoSecurityEngine;
+        if (!engine) return;
+        row._secRunning = true;
+        row.security = await engine.auditToken(row.chain, row.contract);
+        row._secRunning = false;
+        scheduleAlphaRender();
+    }
+
+    async function auditAlphaSymbol(symbol, coinId) {
+        const status = document.getElementById('p6-sec-status');
+        const row = alpha100x.find((item) => item.coin.id === coinId)
+            || alpha100x.find((item) => String(item.coin.symbol || '').toLowerCase() === String(symbol || '').toLowerCase());
+        if (!row) return;
+        if (status) {
+            status.textContent = `⏳ Resolviendo contrato de ${symbol} en DexScreener…`;
+            status.style.color = '#f59e0b';
+        }
+        const resolved = await resolveAlphaContract(symbol);
+        if (!resolved || !resolved.chain) {
+            if (status) {
+                status.textContent = `⚠️ No se pudo resolver un contrato auditables para ${symbol}. Prueba pegando el CA en el escáner superior.`;
+                status.style.color = '#ef4444';
+            }
+            return;
+        }
+        row.contract = resolved.contract;
+        row.chain = resolved.chain;
+        row._secRunning = true;
+        scheduleAlphaRender();
+        const engine = window.CryptoSecurityEngine;
+        row.security = engine ? await engine.auditToken(resolved.chain, resolved.contract) : null;
+        row._secRunning = false;
+        scheduleAlphaRender();
+        if (status) {
+            status.textContent = `✅ ${symbol} auditado en ${resolved.chain.toUpperCase()} · ${resolved.pair} · liquidez ${fmtUSD(resolved.liquidity)}`;
+            status.style.color = '#10b981';
+        }
+    }
+
+    function p6SecYesNo(value) {
+        if (value === true) return '<span style="color:#ef4444;font-weight:700;">Sí</span>';
+        if (value === false) return '<span style="color:#10b981;font-weight:700;">No</span>';
+        return '<span style="color:#9ca3af;">—</span>';
+    }
+
+    function renderP6SecurityCard(result, market, network, contract) {
+        const host = document.getElementById('p6-sec-result');
+        if (!host) return;
+        const engine = window.CryptoSecurityEngine;
+        const links = engine ? engine.getExternalAuditLinks(network, contract) : null;
+        const details = (result && result.details) || {};
+        const flags = Array.isArray(result && result.flagDetails)
+            ? result.flagDetails
+            : (Array.isArray(result && result.flags) ? result.flags.map((text) => ({ text, level: 'warn' })) : []);
+        const short = contract.length > 18 ? `${contract.slice(0, 10)}…${contract.slice(-6)}` : contract;
+        const networkLabel = { bnb: 'BSC', sol: 'Solana', eth: 'Ethereum', base: 'Base', arbitrum: 'Arbitrum', sui: 'Sui' }[network] || network;
+        const price = market && Number.isFinite(Number(market.priceUsd)) ? fmtCoinPrice(market.priceUsd) : '—';
+        const liquidity = market && Number.isFinite(Number(market.liquidityUsd)) ? fmtUSD(market.liquidityUsd) : '—';
+        const badge = engine && result ? engine.badgeHtml(result) : '<span class="sec-badge sec-unknown">⚪ N/D</span>';
+        const metrics = [
+            ['Honeypot', p6SecYesNo(details.isHoneypot)],
+            ['Buy tax', Number.isFinite(details.buyTax) ? `${details.buyTax.toFixed(2)}%` : '—'],
+            ['Sell tax', Number.isFinite(details.sellTax) ? `${details.sellTax.toFixed(2)}%` : '—'],
+            ['Mintable', p6SecYesNo(details.isMintable)],
+            ['Freeze / Blacklist', p6SecYesNo(
+                details.freezeAuthority !== undefined ? details.freezeAuthority
+                    : (details.isBlacklisted !== undefined ? details.isBlacklisted : details.blacklist)
+            )],
+            ['Contrato verificado', p6SecYesNo(details.isOpenSource)],
+            ['Top 10 holders', Number.isFinite(details.top10Pct) ? `${details.top10Pct.toFixed(1)}%` : '—'],
+            ['Holders', details.holderCount != null ? Number(details.holderCount).toLocaleString('en-US') : '—'],
+            ['LP locked', Number.isFinite(details.lpLockedPct) ? `${details.lpLockedPct.toFixed(1)}%` : '—'],
+            ['Precio DEX', price],
+            ['Liquidez DEX', liquidity],
+            ['Fuente', result ? (result.source || '—') : '—']
+        ];
+        const flagHtml = flags.length
+            ? `<div class="p6-sec-flags">${flags.map((flag) => `<div class="p6-sec-flag ${flag.level || 'info'}">${esc(flag.text)}</div>`).join('')}</div>`
+            : '<div class="p6-sec-flags"><div class="p6-sec-flag info">Sin banderas críticas detectadas.</div></div>';
+        const linksHtml = [];
+        if (links && links.bubblemaps) linksHtml.push(`<a class="p6-sec-link" href="${esc(links.bubblemaps)}" target="_blank" rel="noopener noreferrer">🫧 Ver Clusters en Bubblemaps ↗</a>`);
+        if (links && links.report) linksHtml.push(`<a class="p6-sec-link" href="${esc(links.report)}" target="_blank" rel="noopener noreferrer">🔍 Ver Reporte Completo ↗</a>`);
+        host.innerHTML = `<div class="p6-sec-card">
+            <div class="p6-sec-card-head">
+                <strong>${esc(networkLabel)} · ${esc(short)}</strong>
+                ${badge}
+                <span>${esc(result && result.summary ? result.summary : 'Auditoría completada')}</span>
+            </div>
+            <div class="p6-sec-grid">
+                ${metrics.map(([label, value]) => `<div class="p6-sec-metric"><span>${label}</span><b>${value}</b></div>`).join('')}
+            </div>
+            ${flagHtml}
+            ${linksHtml.length ? `<div class="p6-sec-links">${linksHtml.join('')}</div>` : ''}
+        </div>`;
+    }
+
+    async function auditP6Contract() {
+        const select = document.getElementById('p6-sec-network');
+        const input = document.getElementById('p6-sec-ca');
+        const status = document.getElementById('p6-sec-status');
+        const network = select ? select.value : 'bnb';
+        const contract = input ? input.value.trim() : '';
+        if (!contract) {
+            if (status) { status.textContent = 'Pega un contrato (CA) para auditar.'; status.style.color = '#ef4444'; }
+            return;
+        }
+        if (['bnb', 'eth', 'base', 'arbitrum'].includes(network) && !/^0x[a-fA-F0-9]{40}$/.test(contract)) {
+            if (status) { status.textContent = 'El contrato EVM debe tener 42 caracteres (0x + 40 hex).'; status.style.color = '#ef4444'; }
+            return;
+        }
+        if (network === 'sol' && !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(contract)) {
+            if (status) { status.textContent = 'El mint de Solana debe ser Base58 de 32–44 caracteres.'; status.style.color = '#ef4444'; }
+            return;
+        }
+        const engine = window.CryptoSecurityEngine;
+        if (!engine) {
+            if (status) { status.textContent = '⚠️ Motor de seguridad no disponible.'; status.style.color = '#ef4444'; }
+            return;
+        }
+        if (status) { status.textContent = '⏳ Auditando contrato con GoPlus / RugCheck…'; status.style.color = '#f59e0b'; }
+        const [security, market] = await Promise.all([
+            engine.auditToken(network, contract),
+            engine.getTokenMarket(contract)
+        ]);
+        renderP6SecurityCard(security, market, network, contract);
+        if (status) {
+            status.textContent = security
+                ? `✅ Auditoría ${security.label} · fuente ${security.source || '—'}`
+                : '⚪ Sin datos de auditoría para este contrato.';
+            status.style.color = security && security.level === 'danger' ? '#ef4444' : (security && security.level === 'warn' ? '#f59e0b' : '#10b981');
+        }
+    }
+
+    function detectP6Network(value) {
+        const text = String(value || '').trim();
+        if (!text) return null;
+        if (text.includes('::')) return 'sui';
+        if (/^0x[a-fA-F0-9]{40}$/.test(text)) return 'evm';
+        if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(text)) return 'sol';
+        return null;
+    }
+
+    function bindAlphaSecurityScanner() {
+        const input = document.getElementById('p6-sec-ca');
+        const select = document.getElementById('p6-sec-network');
+        const audit = document.getElementById('p6-sec-audit');
+        const clear = document.getElementById('p6-sec-clear');
+        if (input && select) {
+            input.addEventListener('input', () => {
+                const detected = detectP6Network(input.value);
+                if (!detected) return;
+                if (detected === 'evm') {
+                    if (!['bnb', 'eth', 'base', 'arbitrum'].includes(select.value)) select.value = 'bnb';
+                } else {
+                    select.value = detected;
+                }
+            });
+            input.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter') {
+                    event.preventDefault();
+                    auditP6Contract();
+                }
+            });
+        }
+        if (audit) audit.addEventListener('click', auditP6Contract);
+        if (clear) {
+            clear.addEventListener('click', () => {
+                if (input) input.value = '';
+                const result = document.getElementById('p6-sec-result');
+                if (result) result.innerHTML = '';
+                const status = document.getElementById('p6-sec-status');
+                if (status) { status.textContent = 'Autodetección: 0x de 42 = EVM · Base58 = Solana · :: = Sui.'; status.style.color = '#9ca3af'; }
+            });
+        }
     }
 
     function xray90Svg(prices, lo, hi, max, current, testPump) {
@@ -17356,9 +17821,19 @@
     document.getElementById('p6-scan-alpha').onclick = () => scanAlpha100x(false);
     document.getElementById('p6-alpha-refresh').onclick = () => scanAlpha100x(true);
     document.getElementById('p6-alpha-tbody').addEventListener('click', (e) => {
+        if (e.target.closest('[data-sec-badge]')) return;
+        const auditBtn = e.target.closest('[data-p6-audit-symbol]');
+        if (auditBtn) {
+            e.preventDefault();
+            e.stopPropagation();
+            auditAlphaSymbol(auditBtn.getAttribute('data-p6-audit-symbol'), auditBtn.getAttribute('data-p6-audit-coin'));
+            return;
+        }
+        if (e.target.closest('[data-p6-sec-cell]')) return;
         const btn = e.target.closest('[data-p6-alpha90]');
         if (btn) analyzeAlpha90d(btn.getAttribute('data-p6-alpha90'));
     });
+    bindAlphaSecurityScanner();
     document.getElementById('p6-alpha-phase-filters')?.addEventListener('click', (event) => {
         const button = event.target.closest('[data-p6-phase-filter]');
         if (!button) return;
@@ -33566,4 +34041,807 @@
         }
     `;
     document.head.appendChild(style);
+})();
+
+// ============================================================================
+// MOTOR DE SEGURIDAD ON-CHAIN COMPARTIDO · GOPLUS + RUGCHECK + BUBBLEMAPS
+// Usado por Panel 01 (wallets) y Panel 06 (Radar Binance Alpha 100x).
+// Cache en memoria de 10 minutos por red+contrato. Nunca lanza errores a la UI.
+// ============================================================================
+window.CryptoSecurityEngine = (function initCryptoSecurityEngine() {
+    'use strict';
+
+    const TTL = 600000;
+    const cache = new Map();
+    let rugBulkDisabled = false;
+    let goPlusSolanaGate = 0;
+
+    const sleep = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
+    const EVM_CHAINS = {
+        ethereum: { id: 1, label: 'Ethereum', bubblemaps: 'eth' },
+        bsc: { id: 56, label: 'BSC', bubblemaps: 'bsc' },
+        base: { id: 8453, label: 'Base', bubblemaps: 'base' },
+        arbitrum: { id: 42161, label: 'Arbitrum', bubblemaps: 'arbi' }
+    };
+    const NETWORK_ALIASES = {
+        eth: 'ethereum', ethereum: 'ethereum', mainnet: 'ethereum',
+        bnb: 'bsc', bsc: 'bsc', binance: 'bsc', 'binance-smart-chain': 'bsc',
+        base: 'base', arbitrum: 'arbitrum', arb: 'arbitrum', 'arbitrum-one': 'arbitrum',
+        sol: 'solana', solana: 'solana', sui: 'sui',
+        xrp: 'xrp', btc: 'btc', bitcoin: 'btc'
+    };
+    const LEVELS = {
+        danger: { label: 'Peligro', icon: '🔴', color: '#ef4444' },
+        warn: { label: 'Precaución', icon: '🟡', color: '#f59e0b' },
+        safe: { label: 'Limpio', icon: '🟢', color: '#10b981' },
+        unknown: { label: 'N/D', icon: '⚪', color: '#9ca3af' }
+    };
+    const CRITICAL_WALLET_FLAGS = {
+        phishing_activities: 'phishing',
+        stealing_attack: 'stealing',
+        blackmail_activities: 'blackmail',
+        honeypot_related_address: 'honeypot',
+        cybercrime: 'cybercrime',
+        sanctioned: 'sanctioned'
+    };
+
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (char) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[char]));
+    }
+
+    function num(value) {
+        if (value === null || value === undefined || value === '') return null;
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : null;
+    }
+
+    function normalizeNetwork(network) {
+        const clean = String(network || '').trim().toLowerCase();
+        return NETWORK_ALIASES[clean] || clean;
+    }
+
+    function cacheKey(network, contract) {
+        const net = normalizeNetwork(network);
+        const value = String(contract || '').trim();
+        const normalized = (net === 'solana' || net === 'sui') ? value : value.toLowerCase();
+        return `${net}:${normalized}`;
+    }
+
+    function cacheGet(key) {
+        const entry = cache.get(key);
+        if (!entry) return null;
+        if (entry.expiresAt <= Date.now()) {
+            cache.delete(key);
+            return null;
+        }
+        return entry.value;
+    }
+
+    function cacheSet(key, value, ttl = TTL) {
+        cache.set(key, { value, expiresAt: Date.now() + ttl });
+        return value;
+    }
+
+    async function fetchOnce(url, options, timeoutMs = 8000) {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            const response = await fetch(url, {
+                ...options,
+                signal: controller.signal,
+                cache: 'no-store',
+                credentials: 'omit'
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return await response.json();
+        } finally {
+            window.clearTimeout(timer);
+        }
+    }
+
+    async function secureFetch(url, options = {}) {
+        const attempts = [];
+        const local = typeof window.QuantLocalProxy === 'function' ? window.QuantLocalProxy(url) : null;
+        if (local) attempts.push({ url: local, options });
+        attempts.push({ url, options });
+        if (!options.method || String(options.method).toUpperCase() === 'GET') {
+            attempts.push({
+                url: 'https://api.allorigins.win/raw?url=' + encodeURIComponent(url),
+                options: { method: 'GET' }
+            });
+        }
+        let lastError = null;
+        for (const attempt of attempts) {
+            try {
+                return await fetchOnce(attempt.url, attempt.options, 8000);
+            } catch (error) {
+                lastError = error;
+            }
+        }
+        throw lastError || new Error('Sin respuesta de seguridad');
+    }
+
+    function statusFlag(value) {
+        if (value === true || value === 1 || value === '1') return true;
+        if (value && typeof value === 'object') {
+            return value.status === '1' || value.value === '1' || value.status === 1 || value.value === 1;
+        }
+        return false;
+    }
+
+    function getExternalAuditLinks(network, contract) {
+        const net = normalizeNetwork(network);
+        const address = String(contract || '').trim();
+        if (!address) return { bubblemaps: null, report: null, chainId: null };
+        const evm = EVM_CHAINS[net] || null;
+        let bubblemaps = null;
+        if (evm) {
+            bubblemaps = `https://v2.bubblemaps.io/map?address=${encodeURIComponent(address)}&chain=${evm.bubblemaps}`;
+        } else if (net === 'solana') {
+            bubblemaps = `https://v2.bubblemaps.io/map?address=${encodeURIComponent(address)}&chain=sol`;
+        }
+        let report = null;
+        if (evm) {
+            report = `https://gopluslabs.io/token-security/${evm.id}/${encodeURIComponent(address)}`;
+        } else if (net === 'solana') {
+            report = `https://rugcheck.xyz/tokens/${encodeURIComponent(address)}`;
+        }
+        return { bubblemaps, report, chainId: evm ? evm.id : null };
+    }
+
+    function classify({ network, contract, source, details }) {
+        const net = normalizeNetwork(network);
+        const key = cacheKey(net, contract);
+        const d = details || {};
+        const flagDetails = [];
+        let level = 'safe';
+        const add = (text, flagLevel) => {
+            flagDetails.push({ text, level: flagLevel });
+            if (flagLevel === 'danger') level = 'danger';
+            else if (flagLevel === 'warn' && level !== 'danger') level = 'warn';
+        };
+
+        if (d.available === false) {
+            level = 'unknown';
+        } else {
+            if (d.isHoneypot) add('Honeypot: no se puede vender', 'danger');
+            if (d.cannotSellAll) add('No se puede vender el 100% del balance', 'danger');
+            if (Number(d.sellTax) >= 25) add(`Sell tax ${Number(d.sellTax).toFixed(2)}% (≥25%)`, 'danger');
+            if (d.rugged) add('RugCheck: token marcado como rugged', 'danger');
+            if (Number(d.scoreNormalised) >= 75) add(`RugCheck score ${Number(d.scoreNormalised).toFixed(0)}/100 (extremo)`, 'danger');
+            if (d.nonTransferable) add('Token no transferible', 'danger');
+
+            if (d.isMintable) add('Mint authority activa', 'warn');
+            if (d.mintAuthority) add('Mint authority detectada', 'warn');
+            if (d.isFreezable) add('Freeze authority activa', 'warn');
+            if (d.freezeAuthority) add('Freeze authority detectada', 'warn');
+            if (d.isBlacklisted || d.blacklist) add('Blacklist / control de transferencias', 'warn');
+            if (d.metadataMutable) add('Metadata mutable', 'warn');
+            if (d.isProxy) add('Contrato proxy / upgradeable', 'warn');
+            if (d.upgradeable) add('Contrato upgradeable', 'warn');
+            if (d.isOpenSource === false) add('Contrato no verificado', 'warn');
+            if (d.transferFee) add('Transfer fee Token-2022', 'warn');
+            if (d.verificationGap) add('RugCheck no disponible: LP y clusters sin verificar', 'warn');
+            if (Number(d.buyTax) > 5) add(`Buy tax ${Number(d.buyTax).toFixed(2)}%`, 'warn');
+            if (Number(d.sellTax) > 5 && Number(d.sellTax) < 25) add(`Sell tax ${Number(d.sellTax).toFixed(2)}%`, 'warn');
+            if (Number(d.top10Pct) > 50) add(`Top 10 holders concentran ${Number(d.top10Pct).toFixed(1)}%`, 'warn');
+            if (Number(d.scoreNormalised) >= 40 && Number(d.scoreNormalised) < 75) add(`RugCheck score ${Number(d.scoreNormalised).toFixed(0)}/100`, 'warn');
+
+            (Array.isArray(d.risks) ? d.risks : []).forEach((risk) => {
+                const riskLevel = String((risk && risk.level) || '').toLowerCase();
+                const text = `RugCheck: ${(risk && risk.name) || 'riesgo'}${risk && risk.description ? ` — ${risk.description}` : ''}`;
+                if (riskLevel === 'danger') add(text, 'danger');
+                else if (riskLevel === 'warn') add(text, 'warn');
+            });
+
+            if (level === 'safe') flagDetails.push({ text: 'Sin banderas críticas detectadas', level: 'info' });
+        }
+
+        if (d.available === false) {
+            flagDetails.length = 0;
+            flagDetails.push({ text: d.reason || 'Sin datos disponibles', level: 'info' });
+        }
+
+        const meta = LEVELS[level] || LEVELS.unknown;
+        const primary = level === 'danger'
+            ? (flagDetails.find((flag) => flag.level === 'danger') || flagDetails[0])
+            : (level === 'warn'
+                ? (flagDetails.find((flag) => flag.level === 'warn') || flagDetails[0])
+                : flagDetails[0]);
+        const result = {
+            key,
+            network: net,
+            contract: String(contract || ''),
+            source: source || '',
+            level,
+            label: meta.label,
+            icon: meta.icon,
+            color: meta.color,
+            summary: primary ? primary.text : meta.label,
+            flags: flagDetails.map((flag) => flag.text),
+            flagDetails,
+            details: d,
+            updatedAt: Date.now()
+        };
+        result.badgeHtml = badgeHtml(result);
+        return result;
+    }
+
+    function unknownResult(network, contract, reason, ttl = 60000) {
+        const result = classify({
+            network,
+            contract,
+            source: '—',
+            details: { available: false, reason: reason || 'Sin datos disponibles' }
+        });
+        return cacheSet(cacheKey(network, contract), result, ttl);
+    }
+
+    function badgeHtml(result) {
+        const meta = (result && LEVELS[result.level]) || LEVELS.unknown;
+        const key = result && result.key ? result.key : '';
+        const summary = result && result.summary ? result.summary : '';
+        return `<button type="button" class="sec-badge sec-${result && result.level ? result.level : 'unknown'}" data-sec-badge="${esc(key)}" title="${esc(summary)}">${meta.icon} ${esc(meta.label)}</button>`;
+    }
+
+    function normalizeEvm(raw, network, contract) {
+        if (!raw) return null;
+        const holders = Array.isArray(raw.holders) ? raw.holders.slice(0, 10) : [];
+        const top10Pct = holders.reduce((sum, holder) => {
+            const value = parseFloat(holder && holder.percent ? holder.percent : 0);
+            return sum + (Number.isFinite(value) ? value * 100 : 0);
+        }, 0);
+        const buyTax = parseFloat(raw.buy_tax || 0) * 100;
+        const sellTax = parseFloat(raw.sell_tax || 0) * 100;
+        return classify({
+            network,
+            contract,
+            source: 'GoPlus EVM',
+            details: {
+                available: true,
+                isHoneypot: raw.is_honeypot === '1',
+                cannotSellAll: raw.cannot_sell_all === '1',
+                isMintable: raw.is_mintable === '1',
+                isBlacklisted: raw.is_blacklisted === '1',
+                isOpenSource: raw.is_open_source == null ? null : raw.is_open_source === '1',
+                isProxy: raw.is_proxy == null ? null : raw.is_proxy === '1',
+                buyTax: Number.isFinite(buyTax) ? buyTax : 0,
+                sellTax: Number.isFinite(sellTax) ? sellTax : 0,
+                top10Pct,
+                holderCount: raw.holder_count ? Number(raw.holder_count) : null
+            }
+        });
+    }
+
+    async function scanEvm(network, contracts) {
+        const net = normalizeNetwork(network);
+        const chain = EVM_CHAINS[net];
+        const out = {};
+        const list = [...new Set((contracts || []).map((item) => String(item || '').trim()).filter(Boolean))];
+        if (!chain || !list.length) return out;
+        const missing = [];
+        list.forEach((contract) => {
+            const cached = cacheGet(cacheKey(net, contract));
+            if (cached) out[contract.toLowerCase()] = cached;
+            else missing.push(contract);
+        });
+        for (let index = 0; index < missing.length; index += 20) {
+            const batch = missing.slice(index, index + 20);
+            const url = `https://api.gopluslabs.io/api/v1/token_security/${chain.id}?contract_addresses=${batch.map(encodeURIComponent).join(',')}`;
+            try {
+                const data = await secureFetch(url);
+                const result = data && data.result ? data.result : {};
+                batch.forEach((contract) => {
+                    const raw = result[contract.toLowerCase()] || null;
+                    const normalized = raw
+                        ? normalizeEvm(raw, net, contract)
+                        : unknownResult(net, contract, 'GoPlus no devolvió datos para este contrato');
+                    out[contract.toLowerCase()] = normalized;
+                    cacheSet(cacheKey(net, contract), normalized);
+                });
+            } catch (error) {
+                batch.forEach((contract) => {
+                    const normalized = unknownResult(net, contract, 'GoPlus no respondió (timeout/rate limit)');
+                    out[contract.toLowerCase()] = normalized;
+                });
+            }
+        }
+        list.forEach((contract) => {
+            if (!out[contract.toLowerCase()]) {
+                out[contract.toLowerCase()] = unknownResult(net, contract, 'Sin datos de seguridad');
+            }
+        });
+        return out;
+    }
+
+    function normalizeRugCheck(summary, mint) {
+        if (!summary || typeof summary !== 'object') return null;
+        const risks = Array.isArray(summary.risks) ? summary.risks.map((risk) => ({
+            name: risk && risk.name ? risk.name : 'Riesgo',
+            level: String((risk && risk.level) || 'info').toLowerCase(),
+            description: risk && risk.description ? risk.description : ''
+        })) : [];
+        const score = num(summary.score_normalised) != null ? num(summary.score_normalised) : num(summary.score);
+        const lpLockedPct = num(summary.lpLockedPct) != null
+            ? num(summary.lpLockedPct)
+            : (num(summary.lpLocked) != null ? num(summary.lpLocked) : null);
+        const topHolders = Array.isArray(summary.topHolders) ? summary.topHolders.slice(0, 10) : [];
+        let top10Pct = null;
+        if (topHolders.length) {
+            let total = 0;
+            topHolders.forEach((holder) => {
+                const value = parseFloat(
+                    holder && (holder.pct != null ? holder.pct : (holder.percent != null ? holder.percent : holder.percentage)) || 0
+                );
+                if (Number.isFinite(value)) total += value;
+            });
+            if (total > 0 && total <= 1) total *= 100;
+            top10Pct = total > 0 ? total : null;
+        }
+        return classify({
+            network: 'solana',
+            contract: mint,
+            source: 'RugCheck',
+            details: {
+                available: true,
+                scoreNormalised: score,
+                risks,
+                lpLockedPct,
+                mintAuthority: Boolean(summary.mintAuthority || summary.mint_authority),
+                freezeAuthority: Boolean(summary.freezeAuthority || summary.freeze_authority),
+                rugged: summary.rugged === true,
+                top10Pct,
+                holderCount: num(summary.totalHolders) != null ? num(summary.totalHolders) : null,
+                price: num(summary.price),
+                liquidity: num(summary.totalMarketLiquidity)
+            }
+        });
+    }
+
+    function normalizeGoPlusSolana(raw, mint) {
+        if (!raw) return null;
+        const holders = Array.isArray(raw.holders) ? raw.holders.slice(0, 10) : [];
+        const top10Pct = holders.reduce((sum, holder) => {
+            const value = parseFloat(holder && holder.percent ? holder.percent : 0);
+            return sum + (Number.isFinite(value) ? value * 100 : 0);
+        }, 0);
+        const transferFee = raw.transfer_fee && typeof raw.transfer_fee === 'object'
+            ? Number(raw.transfer_fee.fee_bps || raw.transfer_fee.fee || 0) > 0
+            : false;
+        return classify({
+            network: 'solana',
+            contract: mint,
+            source: 'GoPlus Solana',
+            details: {
+                available: true,
+                isHoneypot: raw.is_honeypot === '1' || statusFlag(raw.honeypot),
+                isMintable: statusFlag(raw.mintable),
+                isFreezable: statusFlag(raw.freezable),
+                freezeAuthority: statusFlag(raw.freezable),
+                blacklist: statusFlag(raw.blacklist),
+                metadataMutable: statusFlag(raw.metadata_mutable),
+                nonTransferable: statusFlag(raw.non_transferable),
+                transferFee,
+                verificationGap: true,
+                isOpenSource: null,
+                buyTax: null,
+                sellTax: null,
+                top10Pct,
+                holderCount: raw.holder_count ? Number(raw.holder_count) : null,
+                trustedToken: raw.trusted_token
+            }
+        });
+    }
+
+    async function goPlusSolana(mint, retry = true) {
+        const net = 'solana';
+        try {
+            const wait = Math.max(0, goPlusSolanaGate - Date.now());
+            if (wait) await sleep(wait);
+            goPlusSolanaGate = Date.now() + 700;
+            const url = `https://api.gopluslabs.io/api/v1/solana/token_security?contract_addresses=${encodeURIComponent(mint)}`;
+            const data = await secureFetch(url);
+            if (retry && data && String(data.message || '').toLowerCase().includes('too many')) {
+                await sleep(1600);
+                return goPlusSolana(mint, false);
+            }
+            const result = data && data.result ? data.result : {};
+            const raw = result[mint] || Object.values(result)[0] || null;
+            const normalized = raw
+                ? normalizeGoPlusSolana(raw, mint)
+                : unknownResult(net, mint, 'GoPlus Solana no devolvió datos');
+            cacheSet(cacheKey(net, mint), normalized);
+            return normalized;
+        } catch (error) {
+            return unknownResult(net, mint, 'GoPlus Solana no respondió');
+        }
+    }
+
+    async function auditSolanaMint(mint) {
+        const net = 'solana';
+        const cached = cacheGet(cacheKey(net, mint));
+        if (cached) return cached;
+        const rugPromise = (async () => {
+            try {
+                const data = await secureFetch(`https://api.rugcheck.xyz/v1/tokens/${encodeURIComponent(mint)}/report/summary`);
+                if (data && !data.error) {
+                    const normalized = normalizeRugCheck(data, mint);
+                    if (normalized) {
+                        cacheSet(cacheKey(net, mint), normalized);
+                        return normalized;
+                    }
+                }
+            } catch (error) {
+                // Fallback a GoPlus Solana.
+            }
+            return null;
+        })();
+        const winner = await Promise.race([rugPromise, sleep(5000).then(() => 'timeout')]);
+        if (winner && winner !== 'timeout') return winner;
+        const goPlus = await Promise.race([
+            goPlusSolana(mint),
+            sleep(9000).then(() => null)
+        ]);
+        return goPlus || unknownResult(net, mint, 'GoPlus Solana sin respuesta');
+    }
+
+    function extractBulkSummaries(data, batch) {
+        const found = {};
+        const assign = (item, fallbackMint) => {
+            if (!item || typeof item !== 'object') return;
+            const mint = String(item.mint || item.tokenAddress || item.address || (item.token && item.token.mint) || fallbackMint || '');
+            if (!mint) return;
+            if (batch.includes(mint)) found[mint] = item;
+        };
+        if (Array.isArray(data)) {
+            data.forEach((item) => assign(item, batch.length === 1 ? batch[0] : null));
+        } else if (data && typeof data === 'object') {
+            if (Array.isArray(data.data)) data.data.forEach((item) => assign(item, null));
+            if (Array.isArray(data.tokens)) data.tokens.forEach((item) => assign(item, null));
+            batch.forEach((mint) => {
+                if (data[mint]) assign(data[mint], mint);
+            });
+            if (data.result) {
+                if (Array.isArray(data.result)) data.result.forEach((item) => assign(item, null));
+                else if (typeof data.result === 'object') {
+                    Object.keys(data.result).forEach((key) => {
+                        if (batch.includes(key)) assign(data.result[key], key);
+                    });
+                }
+            }
+        }
+        return found;
+    }
+
+    async function scanSolana(mints, options = {}) {
+        const net = 'solana';
+        const out = {};
+        const list = [...new Set((mints || []).map((item) => String(item || '').trim()).filter(Boolean))];
+        const missing = [];
+        list.forEach((mint) => {
+            const cached = cacheGet(cacheKey(net, mint));
+            if (cached) out[mint] = cached;
+            else missing.push(mint);
+        });
+        if (options.goPlusOnly) {
+            for (const mint of missing) {
+                out[mint] = await goPlusSolana(mint);
+                await sleep(250);
+            }
+            list.forEach((mint) => {
+                if (!out[mint]) out[mint] = unknownResult(net, mint, 'Sin datos de seguridad');
+            });
+            return out;
+        }
+        for (let index = 0; index < missing.length; index += 25) {
+            const batch = missing.slice(index, index + 25);
+            if (batch.length === 1) {
+                out[batch[0]] = await auditSolanaMint(batch[0]);
+                continue;
+            }
+            let summaries = null;
+            if (!rugBulkDisabled) {
+                try {
+                    const data = await secureFetch('https://api.rugcheck.xyz/v1/bulk/tokens/summary', {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({ mints: batch })
+                    });
+                    summaries = extractBulkSummaries(data, batch);
+                } catch (error) {
+                    summaries = null;
+                    rugBulkDisabled = true;
+                }
+            }
+            const unresolved = [];
+            if (summaries) {
+                batch.forEach((mint) => {
+                    const summary = summaries[mint];
+                    const normalized = summary ? normalizeRugCheck(summary, mint) : null;
+                    if (normalized) {
+                        cacheSet(cacheKey(net, mint), normalized);
+                        out[mint] = normalized;
+                    } else {
+                        unresolved.push(mint);
+                    }
+                });
+            } else {
+                unresolved.push(...batch);
+            }
+            if (unresolved.length) {
+                const useRugCheck = unresolved.length <= 12;
+                let cursor = 0;
+                const worker = async () => {
+                    while (cursor < unresolved.length) {
+                        const mint = unresolved[cursor];
+                        cursor += 1;
+                        out[mint] = useRugCheck ? await auditSolanaMint(mint) : await goPlusSolana(mint);
+                    }
+                };
+                await Promise.all([worker(), worker(), worker()]);
+            }
+        }
+        list.forEach((mint) => {
+            if (!out[mint]) out[mint] = unknownResult(net, mint, 'Sin datos de seguridad');
+        });
+        return out;
+    }
+
+    async function scanSui(coinType) {
+        const net = 'sui';
+        const value = String(coinType || '').trim();
+        const cached = cacheGet(cacheKey(net, value));
+        if (cached) return cached;
+        try {
+            const url = `https://api.gopluslabs.io/api/v1/sui/token_security?contract_addresses=${encodeURIComponent(value)}`;
+            const data = await secureFetch(url);
+            const result = data && data.result ? data.result : {};
+            const raw = result[value] || Object.values(result)[0] || null;
+            if (!raw) return unknownResult(net, value, 'GoPlus Sui no devolvió datos');
+            const holders = Array.isArray(raw.holders) ? raw.holders.slice(0, 10) : [];
+            const top10Pct = holders.reduce((sum, holder) => {
+                const percent = parseFloat(holder && holder.percent ? holder.percent : 0);
+                return sum + (Number.isFinite(percent) ? percent * 100 : 0);
+            }, 0);
+            const normalized = classify({
+                network: net,
+                contract: value,
+                source: 'GoPlus Sui',
+                details: {
+                    available: true,
+                    isMintable: statusFlag(raw.mintable),
+                    upgradeable: statusFlag(raw.contract_upgradeable),
+                    blacklist: statusFlag(raw.blacklist),
+                    metadataMutable: statusFlag(raw.metadata_modifiable),
+                    top10Pct,
+                    holderCount: raw.holder_count ? Number(raw.holder_count) : null,
+                    trustedToken: raw.trusted_token
+                }
+            });
+            cacheSet(cacheKey(net, value), normalized);
+            return normalized;
+        } catch (error) {
+            return unknownResult(net, value, 'GoPlus Sui no respondió');
+        }
+    }
+
+    async function auditToken(network, contract) {
+        const net = normalizeNetwork(network);
+        const value = String(contract || '').trim();
+        if (!value) return unknownResult(net, value, 'Sin contrato');
+        const cached = cacheGet(cacheKey(net, value));
+        if (cached) return cached;
+        if (EVM_CHAINS[net]) {
+            const results = await scanEvm(net, [value]);
+            return results[value.toLowerCase()] || unknownResult(net, value, 'Sin datos EVM');
+        }
+        if (net === 'solana') {
+            const results = await scanSolana([value]);
+            return results[value] || unknownResult(net, value, 'Sin datos Solana');
+        }
+        if (net === 'sui') return scanSui(value);
+        return unknownResult(net, value, 'Red sin auditoría externa');
+    }
+
+    async function auditWalletAddress(network, address) {
+        const net = normalizeNetwork(network);
+        const chain = EVM_CHAINS[net];
+        const value = String(address || '').trim();
+        if (!chain || !value) return null;
+        const key = `wallet:${net}:${value.toLowerCase()}`;
+        const cached = cacheGet(key);
+        if (cached) return cached;
+        try {
+            const url = `https://api.gopluslabs.io/api/v1/address_security/${encodeURIComponent(value)}?chain_id=${chain.id}`;
+            const data = await secureFetch(url);
+            const result = data && data.result ? data.result : {};
+            const hits = Object.keys(CRITICAL_WALLET_FLAGS).filter((flag) => String(result[flag]) === '1');
+            const security = {
+                key,
+                network: net,
+                address: value,
+                source: 'GoPlus Address Security',
+                malicious: hits.length > 0,
+                level: hits.length ? 'danger' : 'safe',
+                label: hits.length ? 'Peligro' : 'Sin alertas',
+                flags: hits.map((flag) => CRITICAL_WALLET_FLAGS[flag]),
+                details: result,
+                updatedAt: Date.now()
+            };
+            cacheSet(key, security);
+            return security;
+        } catch (error) {
+            const fallback = {
+                key,
+                network: net,
+                address: value,
+                source: 'GoPlus Address Security',
+                malicious: false,
+                level: 'unknown',
+                label: 'N/D',
+                flags: [],
+                details: {},
+                updatedAt: Date.now()
+            };
+            cacheSet(key, fallback, 60000);
+            return fallback;
+        }
+    }
+
+    function getCached(network, contract) {
+        return cacheGet(cacheKey(network, contract));
+    }
+
+    function getWalletCached(network, address) {
+        const net = normalizeNetwork(network);
+        const chain = EVM_CHAINS[net];
+        if (!chain) return null;
+        return cacheGet(`wallet:${net}:${String(address || '').trim().toLowerCase()}`);
+    }
+
+    async function getTokenMarket(contract) {
+        const value = String(contract || '').trim();
+        if (!value) return null;
+        const key = `market:${value.toLowerCase()}`;
+        const cached = cacheGet(key);
+        if (cached) return cached;
+        try {
+            const data = await secureFetch(`https://api.dexscreener.com/latest/dex/tokens/${encodeURIComponent(value)}`);
+            const pairs = (data && Array.isArray(data.pairs) ? data.pairs : [])
+                .filter((pair) => pair && Number(pair.priceUsd) > 0)
+                .sort((a, b) => (num(b.liquidity && b.liquidity.usd) || 0) - (num(a.liquidity && a.liquidity.usd) || 0));
+            if (!pairs.length) return null;
+            const best = pairs[0];
+            const market = {
+                priceUsd: num(best.priceUsd),
+                liquidityUsd: num(best.liquidity && best.liquidity.usd),
+                dexId: best.dexId || '',
+                chainId: best.chainId || '',
+                pairAddress: best.pairAddress || '',
+                symbol: (best.baseToken && best.baseToken.symbol) || '',
+                name: (best.baseToken && best.baseToken.name) || '',
+                url: best.url || ''
+            };
+            cacheSet(key, market, 60000);
+            return market;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function ensurePopover() {
+        let popover = document.getElementById('crypto-sec-popover');
+        if (popover) return popover;
+        popover = document.createElement('div');
+        popover.id = 'crypto-sec-popover';
+        popover.className = 'sec-popover';
+        popover.hidden = true;
+        document.body.appendChild(popover);
+        document.addEventListener('click', (event) => {
+            if (popover.hidden) return;
+            if (popover.contains(event.target)) return;
+            if (event.target.closest && event.target.closest('[data-sec-badge]')) return;
+            popover.hidden = true;
+        });
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape') popover.hidden = true;
+        });
+        return popover;
+    }
+
+    function showDetails(anchor, key) {
+        const result = cacheGet(key);
+        if (!result || !anchor) return;
+        const popover = ensurePopover();
+        const details = result.details || {};
+        const links = getExternalAuditLinks(result.network, result.contract);
+        const rows = [];
+        const add = (label, value) => {
+            if (value === null || value === undefined || value === '') return;
+            rows.push(`<div><span>${esc(label)}</span><b>${value}</b></div>`);
+        };
+        const yesNo = (value) => (value === true ? 'Sí' : (value === false ? 'No' : '—'));
+        add('Honeypot', details.isHoneypot === undefined ? null : yesNo(details.isHoneypot));
+        add('Buy tax', num(details.buyTax) == null ? null : `${Number(details.buyTax).toFixed(2)}%`);
+        add('Sell tax', num(details.sellTax) == null ? null : `${Number(details.sellTax).toFixed(2)}%`);
+        add('Mintable', details.isMintable === undefined ? null : yesNo(details.isMintable || details.mintAuthority));
+        add('Blacklist', details.isBlacklisted === undefined && details.blacklist === undefined ? null : yesNo(details.isBlacklisted || details.blacklist));
+        add('Contrato verificado', details.isOpenSource === null || details.isOpenSource === undefined ? null : yesNo(details.isOpenSource));
+        add('Proxy / upgradeable', details.isProxy === undefined && details.upgradeable === undefined ? null : yesNo(details.isProxy || details.upgradeable));
+        add('Top 10 holders', num(details.top10Pct) == null ? null : `${Number(details.top10Pct).toFixed(1)}%`);
+        add('Holders', details.holderCount == null ? null : Number(details.holderCount).toLocaleString('en-US'));
+        add('LP locked', num(details.lpLockedPct) == null ? null : `${Number(details.lpLockedPct).toFixed(1)}%`);
+        add('RugCheck score', num(details.scoreNormalised) == null ? null : `${Number(details.scoreNormalised).toFixed(0)}/100`);
+
+        const flags = (result.flagDetails || []).map((flag) => (
+            `<div class="sec-pop-flag ${esc(flag.level || 'info')}">${esc(flag.text)}</div>`
+        )).join('');
+        const linksHtml = [];
+        if (links.bubblemaps) linksHtml.push(`<a href="${esc(links.bubblemaps)}" target="_blank" rel="noopener noreferrer">🫧 Bubblemaps ↗</a>`);
+        if (links.report) linksHtml.push(`<a href="${esc(links.report)}" target="_blank" rel="noopener noreferrer">🔍 Reporte completo ↗</a>`);
+
+        popover.innerHTML = `
+            <div class="sec-popover-head">
+                <strong>${esc(result.icon)} ${esc(result.label)}</strong>
+                <button type="button" class="sec-popover-close" data-sec-close>✕</button>
+            </div>
+            <div class="sec-popover-sub">${esc(result.source || 'Seguridad on-chain')} · ${esc(result.network)}</div>
+            <div class="sec-pop-flags">${flags}</div>
+            ${rows.length ? `<div class="sec-pop-grid">${rows.join('')}</div>` : ''}
+            ${linksHtml.length ? `<div class="sec-pop-links">${linksHtml.join('')}</div>` : ''}
+        `;
+        popover.hidden = false;
+        popover.style.visibility = 'hidden';
+        popover.style.left = '0px';
+        popover.style.top = '0px';
+        const rect = anchor.getBoundingClientRect();
+        const width = Math.min(360, window.innerWidth - 20);
+        const height = Math.min(popover.offsetHeight || 320, window.innerHeight - 20);
+        let left = Math.min(window.innerWidth - width - 10, Math.max(10, rect.left));
+        let top = rect.bottom + 6;
+        if (top + height > window.innerHeight - 10) top = Math.max(10, rect.top - height - 6);
+        popover.style.width = `${width}px`;
+        popover.style.left = `${left}px`;
+        popover.style.top = `${top}px`;
+        popover.style.visibility = 'visible';
+        const close = popover.querySelector('[data-sec-close]');
+        if (close) close.addEventListener('click', () => { popover.hidden = true; });
+    }
+
+    function clearCache() {
+        cache.clear();
+    }
+
+    function cacheUnknown(network, contract, reason, ttl = TTL) {
+        return unknownResult(network, contract, reason, ttl);
+    }
+
+    document.addEventListener('click', (event) => {
+        const target = event.target;
+        if (!target || typeof target.closest !== 'function') return;
+        const badge = target.closest('[data-sec-badge]');
+        if (!badge) return;
+        event.preventDefault();
+        const key = badge.getAttribute('data-sec-badge');
+        if (key) showDetails(badge, key);
+    });
+
+    return Object.freeze({
+        getExternalAuditLinks,
+        auditToken,
+        auditWalletAddress,
+        scanEvm,
+        scanSolana,
+        scanSui,
+        getCached,
+        getWalletCached,
+        badgeHtml,
+        showDetails,
+        getTokenMarket,
+        clearCache,
+        cacheUnknown,
+        ttlMs: TTL
+    });
 })();

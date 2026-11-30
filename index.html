@@ -37,7 +37,7 @@
       }
     };
   </script>
-  <link rel="stylesheet" href="styles.css?v=c07e6f27074">
+  <link rel="stylesheet" href="styles.css?v=c49deaec4e9">
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js" defer></script>
 </head>
 <body>
@@ -1082,6 +1082,7 @@
                       <button class="icon-button small" id="wallet-copy-address" type="button" aria-label="Copiar dirección" title="Copiar dirección"><i data-lucide="copy"></i></button>
                     </div>
                   </div>
+                  <div class="wallet-security-banner" id="wallet-security-banner" hidden></div>
                   <div class="wallet-balance-grid">
                     <div class="wallet-balance-main">
                       <span class="micro-label">Saldo nativo</span>
@@ -1128,14 +1129,18 @@
                         <input type="checkbox" id="wallet-token-hide-dust">
                         <span>🧹 Ocultar polvo/spam (valor &lt; $0.01 o spam)</span>
                       </label>
+                      <label class="wallet-token-toggle" for="wallet-token-hide-danger">
+                        <input type="checkbox" id="wallet-token-hide-danger">
+                        <span>🛡️ Ocultar Honeypots / Peligro</span>
+                      </label>
                     </div>
                     <div class="table-wrap wallet-token-table-wrap">
                       <table class="data-table wallet-token-table">
                         <thead>
-                          <tr><th>#</th><th>Activo</th><th>Contrato</th><th>Cantidad</th><th>Precio</th><th>Valor USD</th><th>Peso</th></tr>
+                          <tr><th>#</th><th>Activo</th><th>Contrato</th><th>🛡️ Seguridad &amp; Clusters</th><th>Cantidad</th><th>Precio</th><th>Valor USD</th><th>Peso</th></tr>
                         </thead>
                         <tbody id="wallet-token-body">
-                          <tr class="placeholder-row"><td colspan="7"><div class="table-empty compact"><span class="empty-icon"><i data-lucide="coins"></i></span><div><strong>Sin activos detectados</strong><span>Consulta una wallet para descubrir todos sus tokens en las 8 redes.</span></div></div></td></tr>
+                          <tr class="placeholder-row"><td colspan="8"><div class="table-empty compact"><span class="empty-icon"><i data-lucide="coins"></i></span><div><strong>Sin activos detectados</strong><span>Consulta una wallet para descubrir todos sus tokens en las 8 redes.</span></div></div></td></tr>
                         </tbody>
                       </table>
                     </div>
@@ -3316,8 +3321,8 @@
       if (window.lucide) window.lucide.createIcons();
     });
   </script>
-  <script src="app.js?v=c07e6f27074" defer></script>
-  <script src="alerts-module.js?v=c07e6f27074" defer></script>
-  <script src="smc-modules.js?v=c07e6f27074" defer></script>
+  <script src="app.js?v=c49deaec4e9" defer></script>
+  <script src="alerts-module.js?v=c49deaec4e9" defer></script>
+  <script src="smc-modules.js?v=c49deaec4e9" defer></script>
 </body>
 </html>

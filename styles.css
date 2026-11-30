@@ -11056,3 +11056,268 @@ body:has(#source-filter-iframe:checked) .source-card:not([data-access~="iframe"]
 }
 
 
+
+/* ============================================================================
+   MOTOR DE SEGURIDAD ON-CHAIN · GoPlus + RugCheck + Bubblemaps
+   Compartido por Panel 01 y Panel 06.
+   ============================================================================ */
+.sec-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.2;
+  border-radius: 99px;
+  padding: 2px 6px;
+  border: 1px solid #374151;
+  background: #0b0e14;
+  color: #d1d5db;
+  cursor: pointer;
+  white-space: nowrap;
+  font-family: inherit;
+}
+
+.sec-badge:hover {
+  filter: brightness(1.18);
+}
+
+.sec-badge.sec-safe {
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, .45);
+  background: rgba(16, 185, 129, .08);
+}
+
+.sec-badge.sec-warn {
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, .45);
+  background: rgba(245, 158, 11, .08);
+}
+
+.sec-badge.sec-danger {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, .5);
+  background: rgba(239, 68, 68, .1);
+}
+
+.sec-badge.sec-unknown {
+  color: #9ca3af;
+  border-color: #374151;
+  background: #111827;
+}
+
+.sec-badge.sec-pending {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, .35);
+  background: rgba(245, 158, 11, .06);
+  cursor: default;
+}
+
+.sec-cell {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 110px;
+}
+
+.sec-bubble {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  border: 1px solid #374151;
+  background: #151924;
+  border-radius: 5px;
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.sec-bubble:hover {
+  border-color: #60a5fa;
+  background: #1f2937;
+}
+
+/* Banner de reputación de wallet · Panel 01 */
+.wallet-security-banner {
+  margin: 8px 0 0;
+  padding: 7px 9px;
+  border-radius: 6px;
+  font-size: 10px;
+  line-height: 1.45;
+  border: 1px solid #1f2937;
+  background: #111827;
+  color: #9ca3af;
+}
+
+.wallet-security-banner[hidden] {
+  display: none;
+}
+
+.wallet-security-banner.is-danger {
+  background: rgba(239, 68, 68, .12);
+  border-color: rgba(239, 68, 68, .5);
+  color: #fca5a5;
+}
+
+.wallet-security-banner.is-safe {
+  background: rgba(16, 185, 129, .08);
+  border-color: rgba(16, 185, 129, .35);
+  color: #6ee7b7;
+}
+
+.wallet-security-banner.is-pending {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, .35);
+  background: rgba(245, 158, 11, .06);
+}
+
+.wallet-security-banner.is-neutral {
+  color: #9ca3af;
+}
+
+/* La tabla de tokens gana una columna de seguridad */
+.wallet-token-table {
+  min-width: 820px;
+}
+
+/* Popover compartido de desglose de seguridad */
+.sec-popover {
+  position: fixed;
+  z-index: 1000000;
+  background: #151924;
+  border: 1px solid #374151;
+  border-radius: 9px;
+  box-shadow: 0 18px 45px rgba(0, 0, 0, .62);
+  padding: 10px;
+  color: #e5e7eb;
+  font-size: 10px;
+  max-height: 420px;
+  overflow: auto;
+}
+
+.sec-popover[hidden] {
+  display: none;
+}
+
+.sec-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid #1f2937;
+  padding-bottom: 6px;
+  margin-bottom: 5px;
+}
+
+.sec-popover-head strong {
+  font-size: 11px;
+  color: #fff;
+}
+
+.sec-popover-close {
+  background: transparent;
+  border: none;
+  color: #9ca3af;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0 3px;
+}
+
+.sec-popover-close:hover {
+  color: #fff;
+}
+
+.sec-popover-sub {
+  font-size: 8.5px;
+  color: #6b7280;
+  margin-bottom: 6px;
+}
+
+.sec-pop-flags {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 7px;
+}
+
+.sec-pop-flag {
+  font-size: 9px;
+  line-height: 1.4;
+  border-left: 2px solid #374151;
+  padding-left: 6px;
+  color: #cbd5e1;
+}
+
+.sec-pop-flag.danger {
+  border-color: #ef4444;
+  color: #fca5a5;
+}
+
+.sec-pop-flag.warn {
+  border-color: #f59e0b;
+  color: #fcd34d;
+}
+
+.sec-pop-flag.info {
+  border-color: #3b82f6;
+  color: #93c5fd;
+}
+
+.sec-pop-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px 9px;
+  border-top: 1px solid #1f2937;
+  padding-top: 6px;
+}
+
+.sec-pop-grid > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 7px;
+}
+
+.sec-pop-grid span {
+  color: #9ca3af;
+}
+
+.sec-pop-grid b {
+  color: #e5e7eb;
+  text-align: right;
+}
+
+.sec-pop-links {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  border-top: 1px solid #1f2937;
+  padding-top: 7px;
+}
+
+.sec-pop-links a {
+  font-size: 9px;
+  font-weight: 700;
+  color: #d1d5db;
+  background: #0b0e14;
+  border: 1px solid #374151;
+  border-radius: 5px;
+  padding: 3px 6px;
+  text-decoration: none;
+}
+
+.sec-pop-links a:hover {
+  border-color: #60a5fa;
+  color: #93c5fd;
+}
+
+@media (max-width: 520px) {
+  .sec-pop-grid {
+    grid-template-columns: 1fr;
+  }
+  .sec-popover {
+    max-width: calc(100vw - 20px);
+  }
+}
