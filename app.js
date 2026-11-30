@@ -23519,6 +23519,13 @@
     const STYLE_ID = 'p8-defi-style';
     const POSITIONS_KEY = 'crypto_panel8_defi_positions_v1';
     const CHECKLIST_KEY = 'crypto_panel8_defi_checklist_v1';
+    const DUAL_KEY = 'crypto_panel8_duallp_strategy_v1';
+    const DUAL_BUCKETS = [
+        { value: 'pool1', label: 'Pool 1 (DCA / USDC)' },
+        { value: 'pool2', label: 'Pool 2 (Rotación / BTC)' },
+        { value: 'reserve', label: 'Escalón DCA 2 (USDC)' },
+        { value: 'satellite', label: 'Pool Satélite (Solo Fees)' }
+    ];
 
     const state = {
         pools: [],
@@ -23532,13 +23539,16 @@
         activeTab: 'pools',
         range: { price: 100, capital: 10000, apy: 25, allocation: 100, min: 80, max: 120 },
         positions: loadPositions(),
-        checklist: loadChecklist()
+        checklist: loadChecklist(),
+        duallp: loadDualStrategy(),
+        duallpEditing: null
     };
 
     let modal = null;
     let overlay = null;
     let canvas = null;
     let poolRequestId = 0;
+    let dualSaveTimer = null;
 
     function esc(value) {
         return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
@@ -23569,6 +23579,14 @@
         if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
         if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
         return `${sign}$${abs.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+    }
+
+    function fmtUsdExact(value) {
+        const n = num(value);
+        if (n == null) return '—';
+        const abs = Math.abs(n);
+        if (abs >= 1e6) return fmtUsd(n);
+        return `${n < 0 ? '-' : ''}$${abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
     }
 
     function fmtPct(value, digits = 2) {
@@ -23622,6 +23640,197 @@
 
     function saveChecklist() {
         try { sessionStorage.setItem(CHECKLIST_KEY, JSON.stringify(state.checklist)); } catch (error) { /* almacenamiento no disponible */ }
+    }
+
+    // ------------------------------------------------------------------------
+    // Estrategia Dual-LP · Persistencia y cálculo
+    // ------------------------------------------------------------------------
+    function defaultDualStrategy() {
+        return {
+            version: 1,
+            plan: {
+                asset: 'HYPE',
+                capital: 10000,
+                targetMult: 2,
+                price: null,
+                btcPrice: null,
+                ratio: null,
+                alloc1: 40,
+                alloc2: 35,
+                alloc3: 25,
+                p1Max: null,
+                p1Min: null,
+                p3Max: null,
+                p3Min: null,
+                p2MinPct: -20,
+                p2MaxPct: 20
+            },
+            checks: { q1: false, q2: false, q3: false },
+            positions: [],
+            feeLogs: [],
+            feeGoal: 1000,
+            updatedAt: Date.now()
+        };
+    }
+
+    function normalizeDualAllocations(plan) {
+        let a = clamp(num(plan.alloc1) == null ? 40 : num(plan.alloc1), 0, 100);
+        let b = clamp(num(plan.alloc2) == null ? 35 : num(plan.alloc2), 0, 100);
+        let c = clamp(num(plan.alloc3) == null ? 25 : num(plan.alloc3), 0, 100);
+        const sum = a + b + c;
+        if (sum <= 0) {
+            a = 40; b = 35; c = 25;
+        } else if (Math.abs(sum - 100) > 0.01) {
+            a = (a / sum) * 100;
+            b = (b / sum) * 100;
+            c = Math.max(0, 100 - a - b);
+        }
+        plan.alloc1 = Math.round(a);
+        plan.alloc2 = Math.round(b);
+        plan.alloc3 = Math.max(0, 100 - plan.alloc1 - plan.alloc2);
+        return plan;
+    }
+
+    function loadDualStrategy() {
+        const base = defaultDualStrategy();
+        try {
+            const raw = localStorage.getItem(DUAL_KEY);
+            if (!raw) return base;
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') return base;
+            const incomingPlan = parsed.plan && typeof parsed.plan === 'object' ? parsed.plan : {};
+            const plan = normalizeDualAllocations({ ...base.plan, ...incomingPlan });
+            const positions = Array.isArray(parsed.positions)
+                ? parsed.positions.filter((item) => item && item.id && item.pair).map((item) => ({
+                    ...item,
+                    capital: num(item.capital) || 0,
+                    currentValue: num(item.currentValue),
+                    min: num(item.min),
+                    max: num(item.max),
+                    price: num(item.price),
+                    openingFees: num(item.openingFees) == null ? (num(item.fees) || 0) : num(item.openingFees),
+                    createdAt: num(item.createdAt) || Date.now()
+                }))
+                : [];
+            const feeLogs = Array.isArray(parsed.feeLogs)
+                ? parsed.feeLogs.filter((log) => log && log.id && num(log.amount) != null).map((log) => ({
+                    id: String(log.id),
+                    date: /^\d{4}-\d{2}-\d{2}$/.test(String(log.date || '')) ? String(log.date) : dualToday(),
+                    amount: num(log.amount) || 0,
+                    poolId: log.poolId ? String(log.poolId) : '',
+                    note: log.note ? String(log.note) : ''
+                }))
+                : [];
+            return {
+                ...base,
+                ...parsed,
+                plan,
+                checks: { ...base.checks, ...(parsed.checks && typeof parsed.checks === 'object' ? parsed.checks : {}) },
+                positions,
+                feeLogs,
+                feeGoal: num(parsed.feeGoal) != null && num(parsed.feeGoal) > 0 ? num(parsed.feeGoal) : 1000,
+                version: 1
+            };
+        } catch (error) {
+            return base;
+        }
+    }
+
+    function saveDualStrategy() {
+        try {
+            localStorage.setItem(DUAL_KEY, JSON.stringify({
+                ...state.duallp,
+                version: 1,
+                updatedAt: Date.now()
+            }));
+        } catch (error) { /* almacenamiento no disponible */ }
+    }
+
+    function scheduleDualSave() {
+        if (dualSaveTimer) window.clearTimeout(dualSaveTimer);
+        dualSaveTimer = window.setTimeout(() => {
+            dualSaveTimer = null;
+            saveDualStrategy();
+        }, 220);
+    }
+
+    function dualToday() {
+        const now = new Date();
+        const utc = new Date(now.getTime() - (now.getTimezoneOffset() * 60000));
+        return utc.toISOString().slice(0, 10);
+    }
+
+    function dualBaseSymbol(pair) {
+        return String(pair || '').split('/')[0].replace(/[^A-Za-z0-9.]/g, '').toUpperCase();
+    }
+
+    function dualFeesFromLogs(poolId) {
+        return state.duallp.feeLogs
+            .filter((log) => log.poolId === poolId)
+            .reduce((sum, log) => sum + (num(log.amount) || 0), 0);
+    }
+
+    function dualPositionFees(position) {
+        return (num(position.openingFees) || 0) + dualFeesFromLogs(position.id);
+    }
+
+    function dualTotals() {
+        const positions = Array.isArray(state.duallp.positions) ? state.duallp.positions : [];
+        const capital = positions.reduce((sum, item) => sum + (num(item.capital) || 0), 0);
+        const current = positions.reduce((sum, item) => {
+            const value = num(item.currentValue);
+            return sum + (value == null ? (num(item.capital) || 0) : value);
+        }, 0);
+        const fees = positions.reduce((sum, item) => sum + dualPositionFees(item), 0);
+        const net = current + fees - capital;
+        return {
+            capital,
+            current,
+            fees,
+            net,
+            netPct: capital > 0 ? (net / capital) * 100 : null,
+            positions
+        };
+    }
+
+    function dualStatus(position) {
+        const price = num(position.price);
+        const min = num(position.min);
+        const max = num(position.max);
+        if (price == null || min == null || max == null || max <= min) {
+            return {
+                key: 'unknown',
+                label: '⚪ SIN PRECIO / RANGO',
+                color: '#9ca3af',
+                action: 'Completa rango y precio para activar el árbol de decisión.',
+                pct: null
+            };
+        }
+        if (price < min) {
+            return {
+                key: 'below',
+                label: '🧊 FUERA ABAJO (100% ACTIVO)',
+                color: '#3b82f6',
+                action: 'NO cerrar en pérdida (evitar cristalizar IL). Activar Reserva Escalón DCA 2.',
+                pct: 0
+            };
+        }
+        if (price > max) {
+            return {
+                key: 'above',
+                label: '💰 FUERA ARRIBA (100% USDC / TP)',
+                color: '#f59e0b',
+                action: 'Cerrar pool, asegurar profit + fees y abrir nuevo DCA abajo.',
+                pct: 100
+            };
+        }
+        return {
+            key: 'in',
+            label: '🟢 EN RANGO — Generando Fees',
+            color: '#10b981',
+            action: 'Mantener posición y revisar el ritmo de fees.',
+            pct: clamp(((price - min) / (max - min)) * 100, 0, 100)
+        };
     }
 
     // ------------------------------------------------------------------------
@@ -24123,10 +24332,794 @@
     }
 
     // ------------------------------------------------------------------------
+    // Pestaña 5 · Estrategia Dual-LP (DCA + Cashflow)
+    // ------------------------------------------------------------------------
+    function dlSet(id, value) {
+        const element = document.getElementById(id);
+        if (element) element.value = value == null ? '' : value;
+    }
+
+    function dlText(id, value) {
+        const element = document.getElementById(id);
+        if (element) element.textContent = value == null ? '' : value;
+    }
+
+    function fmtCoin(value) {
+        const n = num(value);
+        if (n == null) return '—';
+        if (Math.abs(n) >= 1000) return n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+        if (Math.abs(n) >= 1) return n.toLocaleString('en-US', { maximumFractionDigits: 4 });
+        return n.toLocaleString('en-US', { maximumFractionDigits: 6 });
+    }
+
+    function dualPlanModel() {
+        const plan = state.duallp.plan;
+        const price = num(plan.price);
+        const capital = num(plan.capital) || 0;
+        const mult = num(plan.targetMult) || 2;
+        const p1Max = num(plan.p1Max);
+        const p1Min = num(plan.p1Min);
+        const p3Max = num(plan.p3Max);
+        const p3Min = num(plan.p3Min);
+        const ratio = num(plan.ratio);
+        const alloc1 = num(plan.alloc1) || 0;
+        const alloc2 = num(plan.alloc2) || 0;
+        const alloc3 = num(plan.alloc3) || 0;
+        const usd1 = capital * (alloc1 / 100);
+        const usd2 = capital * (alloc2 / 100);
+        const usd3 = capital * (alloc3 / 100);
+        const avg1 = p1Min > 0 && p1Max > 0 ? Math.sqrt(p1Min * p1Max) : null;
+        const avg3 = p3Min > 0 && p3Max > 0 ? Math.sqrt(p3Min * p3Max) : null;
+        const coins1 = avg1 ? usd1 / avg1 : null;
+        const coins3 = avg3 ? usd3 / avg3 : null;
+        const dcaUsd = usd1 + usd3;
+        const dcaCoins = coins1 != null && coins3 != null ? coins1 + coins3 : null;
+        const avgAll = dcaCoins ? dcaUsd / dcaCoins : null;
+        const targetPrice = price > 0 ? price * mult : null;
+        const value1 = coins1 != null && targetPrice ? coins1 * targetPrice : null;
+        const value3 = coins3 != null && targetPrice ? coins3 * targetPrice : null;
+        const valueAll = dcaCoins != null && targetPrice ? dcaCoins * targetPrice : null;
+        const ratioMin = ratio ? ratio * (1 + ((num(plan.p2MinPct) || 0) / 100)) : null;
+        const ratioMax = ratio ? ratio * (1 + ((num(plan.p2MaxPct) || 0) / 100)) : null;
+        return {
+            price, capital, mult, p1Max, p1Min, p3Max, p3Min, ratio,
+            alloc1, alloc2, alloc3, usd1, usd2, usd3,
+            avg1, avg3, coins1, coins3, dcaUsd, dcaCoins, avgAll,
+            targetPrice, value1, value3, valueAll, ratioMin, ratioMax
+        };
+    }
+
+    function dlResultCard(title, badge, rows, isTotal) {
+        return `<div class="p8dl-result-card${isTotal ? ' is-total' : ''}">
+            <div class="p8dl-result-head"><span>${esc(title)}</span><b>${badge}</b></div>
+            <div class="p8dl-result-rows">${rows.map(([label, value, color]) => (
+                `<div><span>${label}</span><b style="color:${color || '#e5e7eb'}">${value}</b></div>`
+            )).join('')}</div>
+        </div>`;
+    }
+
+    function renderDualHero() {
+        const totals = dualTotals();
+        const logs = state.duallp.feeLogs.slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+        const today = dualToday();
+        const todayFees = logs.filter((log) => log.date === today).reduce((sum, log) => sum + (num(log.amount) || 0), 0);
+        const latest = logs[0] || null;
+        const goal = num(state.duallp.feeGoal) || 1000;
+        const progress = clamp((totals.fees / goal) * 100, 0, 100);
+        const goalLabel = totals.fees >= goal
+            ? `Meta ${fmtUsdExact(goal)} alcanzada · ${progress.toFixed(0)}%`
+            : `Meta ${fmtUsdExact(goal)} · ${progress.toFixed(0)}% · faltan ${fmtUsdExact(Math.max(0, goal - totals.fees))}`;
+
+        let chip;
+        if (todayFees > 0) chip = `+${fmtUsdExact(todayFees)} Hoy`;
+        else if (latest) chip = `+${fmtUsdExact(latest.amount)} Último registro (${latest.date})`;
+        else if (totals.fees > 0) chip = `${fmtUsdExact(totals.fees)} fees iniciales`;
+        else chip = 'Sin cobros registrados';
+
+        let start = null;
+        totals.positions.forEach((position) => {
+            if (position.createdAt) start = start == null ? position.createdAt : Math.min(start, position.createdAt);
+        });
+        logs.forEach((log) => {
+            const time = Date.parse(`${log.date}T12:00:00`);
+            if (Number.isFinite(time)) start = start == null ? time : Math.min(start, time);
+        });
+        const days = start ? Math.max(1, Math.ceil((Date.now() - start) / 86400000)) : null;
+        const daily = days ? totals.fees / days : null;
+        const projection = daily != null ? daily * 20 : null;
+
+        dlText('p8dl-total-fees', fmtUsdExact(totals.fees));
+        dlText('p8dl-fee-chip', chip);
+        const bar = document.getElementById('p8dl-fee-bar');
+        if (bar) bar.style.width = `${progress.toFixed(1)}%`;
+        dlText('p8dl-fee-goal-label', goalLabel);
+        dlText('p8dl-daily', daily == null ? '—' : `${fmtUsdExact(daily)}/día`);
+        dlText('p8dl-proj20', projection == null ? '—' : fmtUsdExact(projection));
+        dlText('p8dl-days', days == null ? '—' : `${days} día${days === 1 ? '' : 's'}`);
+        dlText('p8dl-capital', fmtUsd(totals.capital));
+        dlText('p8dl-current', fmtUsd(totals.current));
+        dlText('p8dl-current-fees', fmtUsdExact(totals.current + totals.fees));
+        dlText('p8dl-pnl', fmtUsdExact(totals.net));
+        dlText('p8dl-pnl-pct', totals.netPct == null ? '—' : fmtPct(totals.netPct));
+        const pnlEl = document.getElementById('p8dl-pnl');
+        const pnlPctEl = document.getElementById('p8dl-pnl-pct');
+        const pnlColor = totals.net > 0 ? '#10b981' : (totals.net < 0 ? '#ef4444' : '#9ca3af');
+        if (pnlEl) pnlEl.style.color = pnlColor;
+        if (pnlPctEl) pnlPctEl.style.color = pnlColor;
+        dlText('p8dl-house-total', fmtUsdExact(totals.fees));
+        dlText('p8dl-house-core', fmtUsdExact(totals.fees * 0.7));
+        dlText('p8dl-house-sat', fmtUsdExact(totals.fees * 0.3));
+        dlText('p8dl-hero-hint', totals.positions.length
+            ? `${totals.positions.length} posición(es) registradas · PnL neto = valor actual + fees − capital.`
+            : 'Registra tus pools abajo para activar la contabilidad real.');
+    }
+
+    function renderDualPlanner() {
+        const m = dualPlanModel();
+        const plan = state.duallp.plan;
+        const asset = esc(String(plan.asset || 'ACTIVO').toUpperCase());
+        const totalFees = dualTotals().fees;
+
+        dlText('p8dl-alloc1-label', `${m.alloc1}%`);
+        dlText('p8dl-alloc2-label', `${m.alloc2}%`);
+        dlText('p8dl-alloc3-label', `${m.alloc3}%`);
+        dlText('p8dl-alloc1-usd', fmtUsd(m.usd1));
+        dlText('p8dl-alloc2-usd', fmtUsd(m.usd2));
+        dlText('p8dl-alloc3-usd', fmtUsd(m.usd3));
+        dlText('p8dl-alloc-total', `${m.alloc1 + m.alloc2 + m.alloc3}%`);
+        dlSet('p8dl-ratio', m.ratio == null ? '' : m.ratio);
+
+        if (m.price > 0 && m.p1Min > 0 && m.p1Max > 0) {
+            const low = ((m.p1Min / m.price) - 1) * 100;
+            const high = ((m.p1Max / m.price) - 1) * 100;
+            dlText('p8dl-p1-hint', `Rango ${fmtPrice(m.p1Min)} – ${fmtPrice(m.p1Max)} · ${fmtPct(low, 1)} a ${fmtPct(high, 1)} · media ${m.avg1 ? fmtPrice(m.avg1) : '—'}`);
+        } else {
+            dlText('p8dl-p1-hint', 'Define precio actual, P máx y P mín para calcular el llenado.');
+        }
+        if (m.price > 0 && m.p3Min > 0 && m.p3Max > 0) {
+            const low = ((m.p3Min / m.price) - 1) * 100;
+            const high = ((m.p3Max / m.price) - 1) * 100;
+            dlText('p8dl-p3-hint', `Rango ${fmtPrice(m.p3Min)} – ${fmtPrice(m.p3Max)} · ${fmtPct(low, 1)} a ${fmtPct(high, 1)} · media ${m.avg3 ? fmtPrice(m.avg3) : '—'}`);
+        } else {
+            dlText('p8dl-p3-hint', 'El Escalón 2 se activa cuando el precio pierde el rango de Pool 1.');
+        }
+        if (m.ratio && m.ratioMin && m.ratioMax) {
+            dlText('p8dl-p2-hint', `Relación actual ${m.ratio.toFixed(8)} BTC · rango ${m.ratioMin.toFixed(8)} – ${m.ratioMax.toFixed(8)} BTC`);
+        } else {
+            dlText('p8dl-p2-hint', 'Trae el precio del activo y de BTC para calcular la rotación relativa.');
+        }
+
+        const pnlColor = (value, cost) => (value != null && cost != null ? (value >= cost ? '#10b981' : '#ef4444') : '#e5e7eb');
+        const cards = [];
+
+        cards.push(dlResultCard('Pool 1 · DCA 1', fmtUsdExact(m.usd1), [
+            ['Rango', m.p1Min && m.p1Max ? `${fmtPrice(m.p1Min)} – ${fmtPrice(m.p1Max)}` : '—'],
+            ['Precio medio (√Pmin·Pmax)', m.avg1 ? fmtPrice(m.avg1) : '—'],
+            ['Monedas al llenarse', m.coins1 != null ? `${fmtCoin(m.coins1)} ${asset}` : '—'],
+            [`Valor a ${m.mult}x (${m.targetPrice ? fmtPrice(m.targetPrice) : '—'})`, m.value1 != null ? fmtUsdExact(m.value1) : '—'],
+            ['PnL vs cubeta', m.value1 != null ? fmtUsdExact(m.value1 - m.usd1) : '—', pnlColor(m.value1, m.usd1)]
+        ]));
+
+        cards.push(dlResultCard('Pool 2 · Rotación / BTC', fmtUsdExact(m.usd2), [
+            ['Rango relativo', `${fmtPct(num(plan.p2MinPct) || 0, 0)} / ${fmtPct(num(plan.p2MaxPct) || 0, 0)}`],
+            ['Relación actual', m.ratio ? `${m.ratio.toFixed(8)} BTC` : '—'],
+            ['Rango exacto', m.ratioMin && m.ratioMax ? `${m.ratioMin.toFixed(8)} – ${m.ratioMax.toFixed(8)} BTC` : '—'],
+            ['Función', 'Rotación relativa (no DCA)'],
+            ['Nota', 'Los fees de esta pool alimentan la satélite']
+        ]));
+
+        cards.push(dlResultCard('Escalón DCA 2 · Reserva', fmtUsdExact(m.usd3), [
+            ['Rango', m.p3Min && m.p3Max ? `${fmtPrice(m.p3Min)} – ${fmtPrice(m.p3Max)}` : '—'],
+            ['Precio medio (√Pmin·Pmax)', m.avg3 ? fmtPrice(m.avg3) : '—'],
+            ['Monedas al llenarse', m.coins3 != null ? `${fmtCoin(m.coins3)} ${asset}` : '—'],
+            [`Valor a ${m.mult}x`, m.value3 != null ? fmtUsdExact(m.value3) : '—'],
+            ['PnL vs cubeta', m.value3 != null ? fmtUsdExact(m.value3 - m.usd3) : '—', pnlColor(m.value3, m.usd3)]
+        ]));
+
+        cards.push(dlResultCard('Total DCA + objetivo', fmtUsdExact(m.dcaUsd), [
+            ['Monedas totales (ambos escalones)', m.dcaCoins != null ? `${fmtCoin(m.dcaCoins)} ${asset}` : '—'],
+            ['Precio medio ponderado', m.avgAll ? fmtPrice(m.avgAll) : '—'],
+            [`Precio objetivo (${m.mult}x)`, m.targetPrice ? fmtPrice(m.targetPrice) : '—'],
+            ['Valor de la bolsa al objetivo', m.valueAll != null ? fmtUsdExact(m.valueAll) : '—', pnlColor(m.valueAll, m.dcaUsd)],
+            ['PnL al objetivo', m.valueAll != null ? fmtUsdExact(m.valueAll - m.dcaUsd) : '—', pnlColor(m.valueAll, m.dcaUsd)],
+            ['Satélite disponible (30% fees)', fmtUsdExact(totalFees * 0.3)]
+        ], true));
+
+        const results = document.getElementById('p8dl-results');
+        if (results) results.innerHTML = cards.join('');
+    }
+
+    function renderDualRule0() {
+        const checks = state.duallp.checks || {};
+        document.querySelectorAll('[data-p8dl-check]').forEach((input) => {
+            input.checked = Boolean(checks[input.getAttribute('data-p8dl-check')]);
+        });
+        const pending = ['q1', 'q2', 'q3'].filter((key) => !checks[key]).length;
+        const status = document.getElementById('p8dl-rule0-status');
+        if (!status) return;
+        if (pending === 0) {
+            status.textContent = '✅ Regla #0 completa. Puedes desplegar la estrategia.';
+            status.style.color = '#10b981';
+        } else {
+            status.textContent = `⚠️ Faltan ${pending} comprobación(es) antes de crear posición.`;
+            status.style.color = '#f59e0b';
+        }
+    }
+
+    function renderDualPositions() {
+        const body = document.getElementById('p8dl-pos-body');
+        const summary = document.getElementById('p8dl-pos-summary');
+        if (!body) return;
+        const positions = state.duallp.positions;
+        const totals = dualTotals();
+
+        if (summary) {
+            summary.textContent = positions.length
+                ? `Capital: ${fmtUsd(totals.capital)} · Actual: ${fmtUsd(totals.current)} · Fees: ${fmtUsdExact(totals.fees)} · PnL neto: ${fmtUsdExact(totals.net)} (${fmtPct(totals.netPct)})`
+                : 'Sin posiciones registradas. Añade tu primera pool para activar el seguimiento.';
+        }
+
+        if (!positions.length) {
+            body.innerHTML = '<tr><td colspan="9" style="padding:16px;text-align:center;color:#9ca3af;">Sin posiciones Dual-LP. Registra Pool 1, Pool 2, Reserva o Satélite.</td></tr>';
+            return;
+        }
+
+        body.innerHTML = positions.map((item) => {
+            const bucket = DUAL_BUCKETS.find((entry) => entry.value === item.bucket) || DUAL_BUCKETS[0];
+            const capital = num(item.capital) || 0;
+            const current = num(item.currentValue) == null ? capital : num(item.currentValue);
+            const fees = dualPositionFees(item);
+            const pnl = current + fees - capital;
+            const pnlPct = capital > 0 ? (pnl / capital) * 100 : null;
+            const status = dualStatus(item);
+            const rangeBar = status.pct == null ? '' : `<div class="p8dl-rangebar"><i style="width:${status.pct.toFixed(1)}%;background:${status.color};"></i><em style="left:${status.pct.toFixed(1)}%;"></em></div>`;
+            return `<tr style="border-bottom:1px solid #1f2937;">
+                <td style="padding:7px;"><span class="p8dl-bucket">${esc(bucket.label)}</span></td>
+                <td style="padding:7px;"><strong style="color:#fff;font-size:10px;">${esc(item.pair)}</strong><div style="font-size:8.5px;color:#6b7280;">${esc(item.protocol || '—')}</div></td>
+                <td style="padding:7px;color:#e5e7eb;white-space:nowrap;">${item.min || item.max ? `${fmtPrice(item.min)} – ${fmtPrice(item.max)}` : '—'}</td>
+                <td style="padding:7px;color:#e5e7eb;">${fmtUsd(capital)}</td>
+                <td style="padding:7px;color:#e5e7eb;">${fmtUsd(current)}</td>
+                <td style="padding:7px;color:#10b981;font-weight:700;">${fmtUsdExact(fees)}</td>
+                <td style="padding:7px;font-weight:800;color:${pnl >= 0 ? '#10b981' : '#ef4444'};">${fmtUsdExact(pnl)}<div style="font-size:8px;font-weight:600;">${fmtPct(pnlPct)}</div></td>
+                <td style="padding:7px;min-width:190px;">
+                    <div class="p8dl-state">
+                        <strong style="color:${status.color};">${status.label}</strong>
+                        ${rangeBar}
+                        <div class="p8dl-state-meta">${fmtPrice(item.price)} · rango ${fmtPrice(item.min)} – ${fmtPrice(item.max)}</div>
+                        <div class="p8dl-state-action">${status.action}</div>
+                    </div>
+                </td>
+                <td style="padding:7px;white-space:nowrap;">
+                    <button type="button" class="p8-mini-btn" data-p8dl-fee="${esc(item.id)}">+ Registrar Fee</button>
+                    <button type="button" class="p8-mini-btn" data-p8dl-edit="${esc(item.id)}">✏️</button>
+                    <button type="button" class="p8-mini-btn p8-danger" data-p8dl-del="${esc(item.id)}">✕</button>
+                </td>
+            </tr>`;
+        }).join('');
+    }
+
+    function renderDualFeeLogs() {
+        const host = document.getElementById('p8dl-fee-logs');
+        if (!host) return;
+        const logs = state.duallp.feeLogs.slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+        if (!logs.length) {
+            host.innerHTML = '<div style="font-size:9px;color:#6b7280;">Sin cobros registrados. Usa + Fee en una pool para añadir el primero.</div>';
+            return;
+        }
+        host.innerHTML = logs.slice(0, 12).map((log) => {
+            const pool = state.duallp.positions.find((position) => position.id === log.poolId);
+            return `<div class="p8dl-log-item">
+                <b>+${fmtUsdExact(log.amount)}</b>
+                <span>${esc(log.date)}</span>
+                <span>${esc(pool ? pool.pair : 'Pool eliminada')}</span>
+                ${log.note ? `<span>· ${esc(log.note)}</span>` : ''}
+                <button type="button" class="p8-mini-btn p8-danger" data-p8dl-del-fee="${esc(log.id)}">✕</button>
+            </div>`;
+        }).join('');
+    }
+
+    function renderDualAll() {
+        renderDualHero();
+        renderDualPlanner();
+        renderDualRule0();
+        renderDualPositions();
+        renderDualFeeLogs();
+    }
+
+    function applyDualAllocation(key, value) {
+        const plan = state.duallp.plan;
+        const target = clamp(Math.round(Number(value) || 0), 0, 100);
+        const keys = ['alloc1', 'alloc2', 'alloc3'];
+        const others = keys.filter((item) => item !== key);
+        const remaining = 100 - target;
+        const sumOthers = others.reduce((sum, item) => sum + (num(plan[item]) || 0), 0);
+        plan[key] = target;
+        if (sumOthers <= 0) {
+            plan[others[0]] = Math.floor(remaining / 2);
+            plan[others[1]] = remaining - plan[others[0]];
+        } else {
+            plan[others[0]] = Math.round(remaining * ((num(plan[others[0]]) || 0) / sumOthers));
+            plan[others[1]] = Math.max(0, remaining - plan[others[0]]);
+        }
+    }
+
+    function syncDualAllocInputs() {
+        const plan = state.duallp.plan;
+        const capital = num(plan.capital) || 0;
+        ['alloc1', 'alloc2', 'alloc3'].forEach((key) => {
+            dlSet(`p8dl-${key}`, plan[key]);
+            dlText(`p8dl-${key}-label`, `${plan[key]}%`);
+            dlText(`p8dl-${key}-usd`, fmtUsd(capital * ((num(plan[key]) || 0) / 100)));
+        });
+        dlText('p8dl-alloc-total', `${(num(plan.alloc1) || 0) + (num(plan.alloc2) || 0) + (num(plan.alloc3) || 0)}%`);
+    }
+
+    async function dualBinancePrice(symbol) {
+        try {
+            const data = await fetchJson(`https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(symbol)}`, 12000);
+            const price = num(data && data.price);
+            if (price != null && price > 0) return price;
+        } catch (error) { /* par no listado */ }
+        return null;
+    }
+
+    async function dualAssetQuote(symbol) {
+        const clean = String(symbol || '').replace(/[^A-Za-z0-9.]/g, '').toUpperCase();
+        if (!clean) return null;
+        const btcUsd = await dualBinancePrice('BTCUSDT');
+        const direct = await dualBinancePrice(`${clean}USDT`);
+        const btcPair = await dualBinancePrice(`${clean}BTC`);
+        if (direct) {
+            return {
+                price: direct,
+                btcPrice: btcUsd,
+                ratio: btcPair || (btcUsd ? direct / btcUsd : null),
+                source: 'Binance'
+            };
+        }
+        if (btcPair && btcUsd) {
+            return {
+                price: btcPair * btcUsd,
+                btcPrice: btcUsd,
+                ratio: btcPair,
+                source: 'Binance BTC'
+            };
+        }
+        try {
+            const data = await fetchJson(`https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(`${clean} USDT`)}`, 15000);
+            const pairs = (data && Array.isArray(data.pairs) ? data.pairs : [])
+                .filter((pair) => pair && pair.baseToken && String(pair.baseToken.symbol || '').toUpperCase() === clean && num(pair.priceUsd) > 0)
+                .sort((a, b) => (num(b.liquidity && b.liquidity.usd) || 0) - (num(a.liquidity && a.liquidity.usd) || 0));
+            if (pairs.length) {
+                const price = num(pairs[0].priceUsd);
+                return {
+                    price,
+                    btcPrice: btcUsd,
+                    ratio: btcUsd ? price / btcUsd : null,
+                    source: `DEX ${pairs[0].dexId || ''}`.trim()
+                };
+            }
+        } catch (error) { /* sin DEX */ }
+        return null;
+    }
+
+    async function fetchDualPrice() {
+        const input = document.getElementById('p8dl-asset');
+        const status = document.getElementById('p8dl-price-status');
+        const symbol = input ? input.value.trim().toUpperCase() : '';
+        if (!symbol) {
+            if (status) { status.textContent = 'Indica el activo principal.'; status.style.color = '#ef4444'; }
+            return;
+        }
+        if (status) { status.textContent = `⏳ Consultando ${symbol} en Binance/DEX Screener…`; status.style.color = '#f59e0b'; }
+        const quote = await dualAssetQuote(symbol);
+        if (!quote || !(quote.price > 0)) {
+            if (status) { status.textContent = `⚠️ No se encontró precio para ${symbol}. Prueba el ticker exacto o introdúcelo a mano.`; status.style.color = '#ef4444'; }
+            return;
+        }
+        const plan = state.duallp.plan;
+        plan.asset = symbol;
+        plan.price = quote.price;
+        if (quote.btcPrice) plan.btcPrice = quote.btcPrice;
+        plan.ratio = quote.ratio;
+        plan.p1Max = quote.price;
+        plan.p1Min = quote.price * 0.8;
+        plan.p3Max = plan.p1Min;
+        plan.p3Min = quote.price * 0.58;
+        dlSet('p8dl-price', plan.price);
+        dlSet('p8dl-btc-price', plan.btcPrice);
+        dlSet('p8dl-p1-max', plan.p1Max);
+        dlSet('p8dl-p1-min', plan.p1Min);
+        dlSet('p8dl-p3-max', plan.p3Max);
+        dlSet('p8dl-p3-min', plan.p3Min);
+        scheduleDualSave();
+        renderDualPlanner();
+        if (status) {
+            status.textContent = `✅ ${symbol} ${fmtPrice(quote.price)} · ${quote.source}${plan.btcPrice ? ` · BTC ${fmtPrice(plan.btcPrice)}` : ''}`;
+            status.style.color = '#10b981';
+        }
+    }
+
+    async function refreshDualPrices() {
+        const status = document.getElementById('p8dl-pos-status');
+        const positions = state.duallp.positions;
+        if (!positions.length) {
+            if (status) { status.textContent = 'Registra una posición para actualizar precios.'; status.style.color = '#f59e0b'; }
+            return;
+        }
+        const bases = [...new Set(positions.map((item) => dualBaseSymbol(item.pair)).filter(Boolean))].slice(0, 8);
+        let updated = 0;
+        const failed = [];
+        for (const base of bases) {
+            if (status) { status.textContent = `⏳ Actualizando ${base}…`; status.style.color = '#f59e0b'; }
+            const quote = await dualAssetQuote(base);
+            if (!quote || !(quote.price > 0)) { failed.push(base); continue; }
+            positions.forEach((position) => {
+                if (dualBaseSymbol(position.pair) === base) {
+                    position.price = quote.price;
+                    updated += 1;
+                }
+            });
+            if (String(state.duallp.plan.asset || '').toUpperCase() === base) {
+                state.duallp.plan.price = quote.price;
+                if (quote.btcPrice) state.duallp.plan.btcPrice = quote.btcPrice;
+                state.duallp.plan.ratio = quote.ratio;
+                dlSet('p8dl-price', quote.price);
+                dlSet('p8dl-btc-price', state.duallp.plan.btcPrice);
+            }
+        }
+        scheduleDualSave();
+        renderDualAll();
+        if (status) {
+            status.textContent = `✅ ${updated} precio(s) actualizados${failed.length ? ` · sin datos: ${failed.join(', ')}` : ''}.`;
+            status.style.color = failed.length ? '#f59e0b' : '#10b981';
+        }
+    }
+
+    function resetDualPositionForm() {
+        state.duallpEditing = null;
+        dlSet('p8dl-pos-bucket', 'pool1');
+        ['p8dl-pos-name', 'p8dl-pos-capital', 'p8dl-pos-value', 'p8dl-pos-min', 'p8dl-pos-max', 'p8dl-pos-price', 'p8dl-pos-fees'].forEach((id) => dlSet(id, ''));
+        const add = document.getElementById('p8dl-pos-add');
+        const cancel = document.getElementById('p8dl-pos-cancel');
+        if (add) add.textContent = '+ Añadir posición';
+        if (cancel) cancel.hidden = true;
+    }
+
+    function saveDualPosition() {
+        const status = document.getElementById('p8dl-pos-status');
+        const bucket = document.getElementById('p8dl-pos-bucket')?.value || 'pool1';
+        const rawName = document.getElementById('p8dl-pos-name')?.value.trim() || '';
+        const nameParts = rawName.split('·');
+        const pair = nameParts[0].trim().toUpperCase();
+        const protocol = nameParts.slice(1).join('·').trim();
+        const capital = num(document.getElementById('p8dl-pos-capital')?.value);
+        const currentValue = num(document.getElementById('p8dl-pos-value')?.value);
+        const min = num(document.getElementById('p8dl-pos-min')?.value);
+        const max = num(document.getElementById('p8dl-pos-max')?.value);
+        const price = num(document.getElementById('p8dl-pos-price')?.value);
+        const fees = num(document.getElementById('p8dl-pos-fees')?.value) || 0;
+        if (!pair || capital == null || capital <= 0) {
+            if (status) { status.textContent = 'Indica al menos el par y un capital mayor que 0.'; status.style.color = '#ef4444'; }
+            return;
+        }
+        const payload = { bucket, pair, protocol, capital, currentValue, min, max, price };
+        if (state.duallpEditing) {
+            const position = state.duallp.positions.find((item) => item.id === state.duallpEditing);
+            if (!position) return;
+            const logged = dualFeesFromLogs(position.id);
+            Object.assign(position, payload, { openingFees: Math.max(0, fees - logged) });
+            if (status) { status.textContent = '✅ Posición actualizada.'; status.style.color = '#10b981'; }
+        } else {
+            state.duallp.positions.unshift({
+                id: uid('dual'),
+                ...payload,
+                openingFees: fees,
+                createdAt: Date.now()
+            });
+            if (status) { status.textContent = '✅ Posición registrada.'; status.style.color = '#10b981'; }
+        }
+        saveDualStrategy();
+        resetDualPositionForm();
+        renderDualAll();
+    }
+
+    function editDualPosition(id) {
+        const position = state.duallp.positions.find((item) => item.id === id);
+        if (!position) return;
+        state.duallpEditing = id;
+        dlSet('p8dl-pos-bucket', position.bucket || 'pool1');
+        dlSet('p8dl-pos-name', position.protocol ? `${position.pair} · ${position.protocol}` : position.pair);
+        dlSet('p8dl-pos-capital', position.capital);
+        dlSet('p8dl-pos-value', position.currentValue);
+        dlSet('p8dl-pos-min', position.min);
+        dlSet('p8dl-pos-max', position.max);
+        dlSet('p8dl-pos-price', position.price);
+        dlSet('p8dl-pos-fees', dualPositionFees(position));
+        const add = document.getElementById('p8dl-pos-add');
+        const cancel = document.getElementById('p8dl-pos-cancel');
+        if (add) add.textContent = '💾 Guardar cambios';
+        if (cancel) cancel.hidden = false;
+        const form = document.getElementById('p8dl-pos-form');
+        if (form) form.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+
+    function deleteDualPosition(id) {
+        if (!window.confirm('¿Eliminar esta posición y todo su historial de fees?')) return;
+        state.duallp.positions = state.duallp.positions.filter((item) => item.id !== id);
+        state.duallp.feeLogs = state.duallp.feeLogs.filter((log) => log.poolId !== id);
+        if (state.duallpEditing === id) resetDualPositionForm();
+        saveDualStrategy();
+        renderDualAll();
+    }
+
+    function openDualFeeForm(poolId) {
+        const form = document.getElementById('p8dl-fee-form');
+        const select = document.getElementById('p8dl-fee-pool');
+        const amount = document.getElementById('p8dl-fee-amount');
+        const date = document.getElementById('p8dl-fee-date');
+        const note = document.getElementById('p8dl-fee-note');
+        const status = document.getElementById('p8dl-fee-status');
+        if (!form || !select) return;
+        if (!state.duallp.positions.length) {
+            const mainStatus = document.getElementById('p8dl-pos-status');
+            if (mainStatus) { mainStatus.textContent = 'Registra una posición antes de añadir fees.'; mainStatus.style.color = '#f59e0b'; }
+            return;
+        }
+        select.innerHTML = state.duallp.positions.map((position) => (
+            `<option value="${esc(position.id)}">${esc(position.pair)}</option>`
+        )).join('');
+        select.value = poolId || state.duallp.positions[0].id;
+        if (amount) amount.value = '';
+        if (date) date.value = dualToday();
+        if (note) note.value = '';
+        if (status) status.textContent = '';
+        form.hidden = false;
+        form.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        if (amount) amount.focus();
+    }
+
+    function closeDualFeeForm() {
+        const form = document.getElementById('p8dl-fee-form');
+        if (form) form.hidden = true;
+    }
+
+    function saveDualFee() {
+        const status = document.getElementById('p8dl-fee-status');
+        const poolId = document.getElementById('p8dl-fee-pool')?.value || '';
+        const amount = num(document.getElementById('p8dl-fee-amount')?.value);
+        const date = document.getElementById('p8dl-fee-date')?.value || dualToday();
+        const note = document.getElementById('p8dl-fee-note')?.value.trim() || '';
+        const position = state.duallp.positions.find((item) => item.id === poolId);
+        if (!position) {
+            if (status) { status.textContent = 'Selecciona una pool válida.'; status.style.color = '#ef4444'; }
+            return;
+        }
+        if (amount == null || amount <= 0) {
+            if (status) { status.textContent = 'El importe debe ser mayor que 0.'; status.style.color = '#ef4444'; }
+            return;
+        }
+        state.duallp.feeLogs.push({ id: uid('fee'), date, amount, poolId, note });
+        saveDualStrategy();
+        closeDualFeeForm();
+        renderDualAll();
+        const mainStatus = document.getElementById('p8dl-pos-status');
+        if (mainStatus) {
+            mainStatus.textContent = `✅ +${fmtUsdExact(amount)} registrado en ${position.pair}.`;
+            mainStatus.style.color = '#10b981';
+        }
+    }
+
+    function deleteDualFeeLog(id) {
+        state.duallp.feeLogs = state.duallp.feeLogs.filter((log) => log.id !== id);
+        saveDualStrategy();
+        renderDualAll();
+    }
+
+    function exportDualStrategy() {
+        const payload = {
+            app: 'Panel 08 · Estrategia Dual-LP',
+            exportedAt: new Date().toISOString(),
+            data: state.duallp
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `dual-lp-${dualToday()}.json`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    }
+
+    async function importDualStrategy(file) {
+        const status = document.getElementById('p8dl-strategy-status');
+        try {
+            const text = await file.text();
+            const parsed = JSON.parse(text);
+            const data = parsed && parsed.data ? parsed.data : parsed;
+            if (!data || typeof data !== 'object' || (!data.plan && !data.positions && !data.feeLogs)) {
+                throw new Error('El JSON no contiene una estrategia Dual-LP válida.');
+            }
+            if (!window.confirm('¿Reemplazar la estrategia actual por el JSON importado?')) return;
+            localStorage.setItem(DUAL_KEY, JSON.stringify(data));
+            state.duallp = loadDualStrategy();
+            state.duallpEditing = null;
+            hydrateDualForm();
+            if (status) { status.textContent = '✅ Estrategia importada correctamente.'; status.style.color = '#10b981'; }
+        } catch (error) {
+            if (status) { status.textContent = `⚠️ No se pudo importar: ${error.message}`; status.style.color = '#ef4444'; }
+        }
+    }
+
+    function hydrateDualForm() {
+        const plan = state.duallp.plan;
+        dlSet('p8dl-asset', plan.asset);
+        dlSet('p8dl-capital-input', plan.capital);
+        dlSet('p8dl-target-mult', plan.targetMult);
+        dlSet('p8dl-price', plan.price);
+        dlSet('p8dl-btc-price', plan.btcPrice);
+        dlSet('p8dl-ratio', plan.ratio);
+        dlSet('p8dl-p1-max', plan.p1Max);
+        dlSet('p8dl-p1-min', plan.p1Min);
+        dlSet('p8dl-p3-max', plan.p3Max);
+        dlSet('p8dl-p3-min', plan.p3Min);
+        dlSet('p8dl-p2-min-pct', plan.p2MinPct);
+        dlSet('p8dl-p2-max-pct', plan.p2MaxPct);
+        dlSet('p8dl-fee-goal', state.duallp.feeGoal);
+        syncDualAllocInputs();
+        resetDualPositionForm();
+        renderDualAll();
+        saveDualStrategy();
+    }
+
+    function bindDualLP() {
+        const plan = state.duallp.plan;
+
+        const bindPlanInput = (id, key, type) => {
+            const element = document.getElementById(id);
+            if (!element) return;
+            element.addEventListener('input', () => {
+                const previous = num(plan[key]);
+                if (type === 'text') plan[key] = element.value.trim().toUpperCase();
+                else plan[key] = num(element.value);
+
+                if (key === 'price' || key === 'btcPrice') {
+                    const price = num(plan.price);
+                    const btc = num(plan.btcPrice);
+                    plan.ratio = price > 0 && btc > 0 ? price / btc : plan.ratio;
+                    dlSet('p8dl-ratio', plan.ratio);
+                    if (key === 'price' && price > 0) {
+                        if (num(plan.p1Max) == null) plan.p1Max = price;
+                        if (num(plan.p1Min) == null) plan.p1Min = price * 0.8;
+                        if (num(plan.p3Max) == null) plan.p3Max = plan.p1Min;
+                        if (num(plan.p3Min) == null) plan.p3Min = price * 0.58;
+                        dlSet('p8dl-p1-max', plan.p1Max);
+                        dlSet('p8dl-p1-min', plan.p1Min);
+                        dlSet('p8dl-p3-max', plan.p3Max);
+                        dlSet('p8dl-p3-min', plan.p3Min);
+                    }
+                }
+
+                if (key === 'p1Min') {
+                    const currentP3Max = num(plan.p3Max);
+                    if (currentP3Max == null || (previous != null && Math.abs(currentP3Max - previous) < 1e-9)) {
+                        plan.p3Max = num(plan.p1Min);
+                        dlSet('p8dl-p3-max', plan.p3Max);
+                    }
+                }
+
+                if (key === 'capital') syncDualAllocInputs();
+                scheduleDualSave();
+                renderDualPlanner();
+            });
+        };
+
+        bindPlanInput('p8dl-asset', 'asset', 'text');
+        bindPlanInput('p8dl-capital-input', 'capital', 'number');
+        bindPlanInput('p8dl-target-mult', 'targetMult', 'number');
+        bindPlanInput('p8dl-price', 'price', 'number');
+        bindPlanInput('p8dl-btc-price', 'btcPrice', 'number');
+        bindPlanInput('p8dl-p1-max', 'p1Max', 'number');
+        bindPlanInput('p8dl-p1-min', 'p1Min', 'number');
+        bindPlanInput('p8dl-p3-max', 'p3Max', 'number');
+        bindPlanInput('p8dl-p3-min', 'p3Min', 'number');
+        bindPlanInput('p8dl-p2-min-pct', 'p2MinPct', 'number');
+        bindPlanInput('p8dl-p2-max-pct', 'p2MaxPct', 'number');
+
+        ['alloc1', 'alloc2', 'alloc3'].forEach((key) => {
+            const element = document.getElementById(`p8dl-${key}`);
+            if (!element) return;
+            element.addEventListener('input', () => {
+                applyDualAllocation(key, Number(element.value));
+                syncDualAllocInputs();
+                scheduleDualSave();
+                renderDualPlanner();
+            });
+        });
+
+        const fetchButton = document.getElementById('p8dl-fetch-price');
+        if (fetchButton) fetchButton.addEventListener('click', fetchDualPrice);
+        const assetInput = document.getElementById('p8dl-asset');
+        if (assetInput) {
+            assetInput.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter') {
+                    event.preventDefault();
+                    fetchDualPrice();
+                }
+            });
+        }
+
+        const goalInput = document.getElementById('p8dl-fee-goal');
+        if (goalInput) {
+            goalInput.addEventListener('input', () => {
+                state.duallp.feeGoal = num(goalInput.value) || 1000;
+                scheduleDualSave();
+                renderDualHero();
+            });
+        }
+
+        document.querySelectorAll('[data-p8dl-check]').forEach((input) => {
+            input.addEventListener('change', () => {
+                state.duallp.checks[input.getAttribute('data-p8dl-check')] = input.checked;
+                scheduleDualSave();
+                renderDualRule0();
+            });
+        });
+
+        const addButton = document.getElementById('p8dl-pos-add');
+        if (addButton) addButton.addEventListener('click', saveDualPosition);
+        const cancelButton = document.getElementById('p8dl-pos-cancel');
+        if (cancelButton) cancelButton.addEventListener('click', resetDualPositionForm);
+        const refreshButton = document.getElementById('p8dl-refresh-prices');
+        if (refreshButton) refreshButton.addEventListener('click', refreshDualPrices);
+
+        const body = document.getElementById('p8dl-pos-body');
+        if (body) {
+            body.addEventListener('click', (event) => {
+                const fee = event.target.closest('[data-p8dl-fee]');
+                if (fee) { openDualFeeForm(fee.getAttribute('data-p8dl-fee')); return; }
+                const edit = event.target.closest('[data-p8dl-edit]');
+                if (edit) { editDualPosition(edit.getAttribute('data-p8dl-edit')); return; }
+                const del = event.target.closest('[data-p8dl-del]');
+                if (del) deleteDualPosition(del.getAttribute('data-p8dl-del'));
+            });
+        }
+
+        const feeSave = document.getElementById('p8dl-fee-save');
+        if (feeSave) feeSave.addEventListener('click', saveDualFee);
+        const feeCancel = document.getElementById('p8dl-fee-cancel');
+        if (feeCancel) feeCancel.addEventListener('click', closeDualFeeForm);
+        const feeLogs = document.getElementById('p8dl-fee-logs');
+        if (feeLogs) {
+            feeLogs.addEventListener('click', (event) => {
+                const del = event.target.closest('[data-p8dl-del-fee]');
+                if (del) deleteDualFeeLog(del.getAttribute('data-p8dl-del-fee'));
+            });
+        }
+
+        const exportButton = document.getElementById('p8dl-export');
+        if (exportButton) exportButton.addEventListener('click', exportDualStrategy);
+        const importButton = document.getElementById('p8dl-import-btn');
+        const importInput = document.getElementById('p8dl-import');
+        if (importButton && importInput) {
+            importButton.addEventListener('click', () => importInput.click());
+            importInput.addEventListener('change', async () => {
+                const file = importInput.files && importInput.files[0];
+                if (file) await importDualStrategy(file);
+                importInput.value = '';
+            });
+        }
+
+        hydrateDualForm();
+    }
+
+    // ------------------------------------------------------------------------
     // Pestañas
     // ------------------------------------------------------------------------
     function switchTab(tab) {
-        state.activeTab = ['pools', 'range', 'risk', 'positions'].includes(tab) ? tab : 'pools';
+        state.activeTab = ['pools', 'range', 'risk', 'positions', 'duallp'].includes(tab) ? tab : 'pools';
         document.querySelectorAll('[data-p8-tab]').forEach((button) => {
             const active = button.getAttribute('data-p8-tab') === state.activeTab;
             button.classList.toggle('is-active', active);
@@ -24139,6 +25132,7 @@
         if (state.activeTab === 'range') calculateRange();
         if (state.activeTab === 'risk') { calculateEfficiency(); updateCheckScore(); }
         if (state.activeTab === 'positions') renderPositions();
+        if (state.activeTab === 'duallp') renderDualAll();
     }
 
     // ------------------------------------------------------------------------
@@ -24187,6 +25181,86 @@
         .p8-horizon { background:#151924; color:#d1d5db; border:1px solid #374151; border-radius:5px; padding:5px 8px; font-size:9.5px; font-weight:700; cursor:pointer; }
         .p8-horizon.is-active { background:#3b82f6; color:#fff; border-color:#3b82f6; }
         .p8-badge { display:inline-block; font-size:8px; font-weight:700; padding:1px 5px; border-radius:4px; border:1px solid #374151; }
+        .p8dl-hero { display:grid; grid-template-columns:repeat(auto-fit,minmax(195px,1fr)); gap:8px; margin-bottom:12px; }
+        .p8dl-kpi { background:#151924; border:1px solid #1f2937; border-radius:9px; padding:10px; min-width:0; }
+        .p8dl-kpi-label { display:block; font-size:8.5px; letter-spacing:.04em; text-transform:uppercase; color:#9ca3af; }
+        .p8dl-kpi-value { display:block; font-size:23px; font-weight:800; line-height:1.15; margin:3px 0; color:#f3f4f6; }
+        .p8dl-green { color:#10b981; } .p8dl-blue { color:#3b82f6; } .p8dl-amber { color:#f59e0b; } .p8dl-red { color:#ef4444; }
+        .p8dl-chip { display:inline-block; font-size:8.5px; color:#10b981; background:rgba(16,185,129,.1); border:1px solid rgba(16,185,129,.35); border-radius:99px; padding:1px 6px; }
+        .p8dl-progress { height:5px; border-radius:99px; background:#0b0e14; border:1px solid #1f2937; overflow:hidden; margin:7px 0 3px; }
+        .p8dl-progress i { display:block; height:100%; width:0; background:linear-gradient(90deg,#10b981,#34d399); transition:width .25s ease; }
+        .p8dl-kpi-sub, .p8dl-kpi-note { display:block; font-size:8.5px; color:#9ca3af; margin-top:3px; line-height:1.35; }
+        .p8dl-kpi-sub b { color:#e5e7eb; }
+        .p8dl-kpi-note { color:#6b7280; font-style:italic; }
+        .p8dl-split { display:flex; gap:7px; margin-top:6px; }
+        .p8dl-split > div { flex:1; background:#0b0e14; border:1px solid #1f2937; border-radius:6px; padding:5px; }
+        .p8dl-split span { display:block; font-size:8px; color:#9ca3af; }
+        .p8dl-split b { font-size:12px; color:#f59e0b; }
+        .p8dl-goal { display:flex; align-items:center; gap:4px; font-size:8.5px; color:#9ca3af; margin-top:7px; }
+        .p8dl-goal input { width:78px; background:#0b0e14; border:1px solid #374151; color:#fff; border-radius:4px; padding:2px 4px; font-size:9px; }
+        .p8dl-section { background:#111827; border:1px solid #1f2937; border-radius:9px; padding:10px; margin-bottom:11px; }
+        .p8dl-section-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+        .p8dl-section-head h4 { margin:0; font-size:11px; color:#f59e0b; }
+        .p8dl-section-head span { font-size:8.5px; color:#6b7280; }
+        .p8dl-inline { display:flex; gap:5px; }
+        .p8dl-inline .p8-input { flex:1; }
+        .p8dl-grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:7px; }
+        .p8dl-alloc-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:8px; margin:10px 0; }
+        .p8dl-alloc { background:#0b0e14; border:1px solid #1f2937; border-radius:7px; padding:7px; }
+        .p8dl-alloc-head { display:flex; justify-content:space-between; gap:6px; font-size:9px; color:#d1d5db; }
+        .p8dl-alloc-head strong { font-size:9px; }
+        .p8dl-alloc-head span { color:#10b981; font-weight:800; }
+        .p8dl-alloc input[type=range] { width:100%; margin:6px 0 2px; accent-color:#10b981; }
+        .p8dl-alloc small { font-size:9px; color:#9ca3af; }
+        .p8dl-alloc-total { align-self:center; font-size:9px; color:#9ca3af; text-align:center; }
+        .p8dl-alloc-total b { color:#fff; font-size:13px; }
+        .p8dl-range-hint { background:#0b0e14; border-left:2px solid #3b82f6; border-radius:4px; padding:6px; font-size:8.5px; color:#9ca3af; line-height:1.4; align-self:end; }
+        .p8dl-results { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:8px; margin-top:10px; }
+        .p8dl-result-card { background:#0b0e14; border:1px solid #1f2937; border-radius:8px; padding:8px; }
+        .p8dl-result-card.is-total { border-color:rgba(16,185,129,.35); background:rgba(16,185,129,.05); }
+        .p8dl-result-head { display:flex; justify-content:space-between; gap:6px; align-items:baseline; border-bottom:1px solid #1f2937; padding-bottom:5px; margin-bottom:5px; }
+        .p8dl-result-head span { font-size:8.5px; color:#9ca3af; text-transform:uppercase; letter-spacing:.04em; }
+        .p8dl-result-head b { font-size:13px; color:#fff; }
+        .p8dl-result-rows > div { display:flex; justify-content:space-between; gap:8px; font-size:8.8px; padding:2px 0; }
+        .p8dl-result-rows span { color:#9ca3af; }
+        .p8dl-result-rows b { color:#e5e7eb; text-align:right; }
+        .p8dl-rule0 { margin-top:10px; background:#0b0e14; border:1px solid rgba(245,158,11,.35); border-radius:8px; padding:9px; }
+        .p8dl-rule0 h5 { margin:0 0 5px; font-size:10px; color:#f59e0b; }
+        .p8dl-rule0 label { display:flex; gap:7px; align-items:flex-start; font-size:9.5px; color:#d1d5db; padding:4px 0; border-bottom:1px solid #1f2937; cursor:pointer; }
+        .p8dl-rule0 input { margin-top:2px; accent-color:#f59e0b; }
+        .p8dl-form { background:#0b0e14; border:1px solid #1f2937; border-radius:8px; padding:8px; margin-bottom:8px; }
+        .p8dl-form-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:7px; }
+        .p8dl-primary { background:#10b981; color:#000; border:1px solid #10b981; border-radius:5px; padding:5px 9px; font-size:9.5px; font-weight:800; cursor:pointer; }
+        .p8dl-table { min-width:1150px; }
+        .p8dl-bucket { display:inline-block; font-size:8px; font-weight:800; border-radius:4px; padding:1px 5px; border:1px solid #374151; color:#d1d5db; background:#151924; }
+        .p8dl-state strong { display:block; font-size:9px; }
+        .p8dl-rangebar { position:relative; height:5px; border-radius:99px; background:#1f2937; margin:4px 0 3px; }
+        .p8dl-rangebar i { display:block; height:100%; border-radius:99px; }
+        .p8dl-rangebar em { position:absolute; top:-2px; width:2px; height:9px; background:#fff; transform:translateX(-1px); }
+        .p8dl-state-meta { font-size:8px; color:#9ca3af; }
+        .p8dl-state-action { font-size:8px; color:#d1d5db; margin-top:2px; line-height:1.35; }
+        .p8dl-fee-form { background:#0b0e14; border:1px solid rgba(16,185,129,.35); border-radius:8px; padding:8px; margin:9px 0; }
+        .p8dl-fee-log { margin-top:9px; }
+        .p8dl-fee-log h5 { margin:0 0 5px; font-size:10px; color:#f59e0b; }
+        .p8dl-log-item { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:8.8px; color:#d1d5db; background:#0b0e14; border:1px solid #1f2937; border-radius:5px; padding:4px 7px; margin-bottom:4px; }
+        .p8dl-log-item b { color:#10b981; }
+        .p8dl-log-item span { color:#9ca3af; }
+        .p8dl-log-item button { margin-left:auto; }
+        .p8dl-rules { background:#111827; border:1px solid #1f2937; border-radius:8px; padding:8px 10px; }
+        .p8dl-rules summary { cursor:pointer; color:#f59e0b; font-size:10.5px; font-weight:700; }
+        .p8dl-rules summary::-webkit-details-marker { display:none; }
+        .p8dl-rules summary::before { content:'▸ '; }
+        .p8dl-rules[open] summary::before { content:'▾ '; }
+        .p8dl-rules-body { margin-top:7px; font-size:9.5px; color:#cbd5e1; line-height:1.55; }
+        .p8dl-rules-body ol { margin:0; padding-left:17px; }
+        .p8dl-rules-body li { margin-bottom:4px; }
+        .p8dl-rules-body strong { color:#e5e7eb; }
+        .p8dl-export { display:flex; gap:7px; flex-wrap:wrap; margin-top:8px; }
+        @media (max-width: 760px) {
+            .p8dl-hero { grid-template-columns:1fr; }
+            .p8dl-results { grid-template-columns:1fr; }
+            .p8dl-table { min-width:980px; }
+        }
         @media (max-width: 760px) {
             .p8-grid2 { grid-template-columns:1fr; }
             .p8-table { min-width:760px; }
@@ -24219,6 +25293,7 @@
             <button type="button" class="p8-tab" data-p8-tab="range">📐 Rangos & IL</button>
             <button type="button" class="p8-tab" data-p8-tab="risk">🛡️ Riesgo & Eficiencia</button>
             <button type="button" class="p8-tab" data-p8-tab="positions">🌐 Mis Posiciones</button>
+            <button type="button" class="p8-tab" data-p8-tab="duallp">🔄 Estrategia Dual-LP</button>
         </div>
 
         <div data-p8-pane="pools">
@@ -24375,6 +25450,183 @@
                 <a class="p8-link" href="https://de.fi/scanner" target="_blank" rel="noopener noreferrer">De.Fi Scanner ↗</a>
             </div>
         </div>
+
+        <div data-p8-pane="duallp" style="display:none;">
+            <div class="p8dl-hero">
+                <div class="p8dl-kpi">
+                    <span class="p8dl-kpi-label">Total fees generados</span>
+                    <strong class="p8dl-kpi-value p8dl-green" id="p8dl-total-fees">$0.00</strong>
+                    <span class="p8dl-chip" id="p8dl-fee-chip">Sin cobros registrados</span>
+                    <div class="p8dl-progress"><i id="p8dl-fee-bar"></i></div>
+                    <small class="p8dl-kpi-sub" id="p8dl-fee-goal-label">Meta $1,000 · 0%</small>
+                </div>
+                <div class="p8dl-kpi">
+                    <span class="p8dl-kpi-label">Ritmo de cashflow</span>
+                    <strong class="p8dl-kpi-value p8dl-blue" id="p8dl-daily">—</strong>
+                    <span class="p8dl-kpi-sub">Proyección 20 días: <b id="p8dl-proj20">—</b></span>
+                    <span class="p8dl-kpi-sub">Días reales: <b id="p8dl-days">—</b></span>
+                    <span class="p8dl-kpi-note">Mismas pools pueden rendir en 24h o en 60d.</span>
+                </div>
+                <div class="p8dl-kpi">
+                    <span class="p8dl-kpi-label">Capital base vs. valor actual + fees</span>
+                    <strong class="p8dl-kpi-value" id="p8dl-pnl">—</strong>
+                    <span class="p8dl-kpi-sub" id="p8dl-pnl-pct">—</span>
+                    <span class="p8dl-kpi-sub">Capital: <b id="p8dl-capital">$0</b> · Actual: <b id="p8dl-current">$0</b></span>
+                    <span class="p8dl-kpi-sub">Actual + fees: <b id="p8dl-current-fees">$0.00</b></span>
+                    <span class="p8dl-kpi-note">PnL neto real incluye IL y fees cobrados.</span>
+                </div>
+                <div class="p8dl-kpi">
+                    <span class="p8dl-kpi-label">House Money · fees cobrados</span>
+                    <strong class="p8dl-kpi-value p8dl-amber" id="p8dl-house-total">$0.00</strong>
+                    <div class="p8dl-split">
+                        <div><span>Core 70%</span><b id="p8dl-house-core">$0.00</b></div>
+                        <div><span>Satélite 30%</span><b id="p8dl-house-sat">$0.00</b></div>
+                    </div>
+                    <label class="p8dl-goal">Meta de cobro $<input id="p8dl-fee-goal" type="number" min="1" step="1" value="1000"></label>
+                </div>
+            </div>
+            <div id="p8dl-hero-hint" class="p8-status"></div>
+
+            <div class="p8dl-section">
+                <div class="p8dl-section-head">
+                    <h4>🧮 Planificador de las 4 cubetas</h4>
+                    <span>DCA pagado con fees · media geométrica de llenado</span>
+                </div>
+                <div class="p8dl-grid3">
+                    <label class="p8-label">Activo principal (alta convicción)
+                        <div class="p8dl-inline">
+                            <input id="p8dl-asset" class="p8-input" type="text" value="HYPE" spellcheck="false" autocomplete="off">
+                            <button type="button" id="p8dl-fetch-price" class="p8-mini-btn">📡 Precio</button>
+                        </div>
+                    </label>
+                    <label class="p8-label">Capital total ($)<input id="p8dl-capital-input" class="p8-input" type="number" step="any" min="0" value="10000"></label>
+                    <label class="p8-label">Precio objetivo (x)<input id="p8dl-target-mult" class="p8-input" type="number" step="any" min="1" value="2"></label>
+                    <label class="p8-label">Precio actual ($)<input id="p8dl-price" class="p8-input" type="number" step="any"></label>
+                    <label class="p8-label">Precio BTC ($)<input id="p8dl-btc-price" class="p8-input" type="number" step="any"></label>
+                    <label class="p8-label">Relación Activo/BTC<input id="p8dl-ratio" class="p8-input" type="number" step="any" readonly></label>
+                </div>
+                <div id="p8dl-price-status" class="p8-status">Pulsa «📡 Precio» o escribe el precio a mano.</div>
+
+                <div class="p8dl-alloc-grid">
+                    <div class="p8dl-alloc">
+                        <div class="p8dl-alloc-head"><strong>Pool 1 · Activo/USDC</strong><span id="p8dl-alloc1-label">40%</span></div>
+                        <input id="p8dl-alloc1" type="range" min="0" max="100" step="1" value="40">
+                        <small id="p8dl-alloc1-usd">$4,000</small>
+                    </div>
+                    <div class="p8dl-alloc">
+                        <div class="p8dl-alloc-head"><strong>Pool 2 · Activo/BTC</strong><span id="p8dl-alloc2-label">35%</span></div>
+                        <input id="p8dl-alloc2" type="range" min="0" max="100" step="1" value="35">
+                        <small id="p8dl-alloc2-usd">$3,500</small>
+                    </div>
+                    <div class="p8dl-alloc">
+                        <div class="p8dl-alloc-head"><strong>Reserva · DCA 2</strong><span id="p8dl-alloc3-label">25%</span></div>
+                        <input id="p8dl-alloc3" type="range" min="0" max="100" step="1" value="25">
+                        <small id="p8dl-alloc3-usd">$2,500</small>
+                    </div>
+                    <div class="p8dl-alloc-total">Total<br><b id="p8dl-alloc-total">100%</b></div>
+                </div>
+
+                <div class="p8dl-grid3">
+                    <label class="p8-label">Pool 1 · P máx ($)<input id="p8dl-p1-max" class="p8-input" type="number" step="any"></label>
+                    <label class="p8-label">Pool 1 · P mín ($)<input id="p8dl-p1-min" class="p8-input" type="number" step="any"></label>
+                    <div class="p8dl-range-hint" id="p8dl-p1-hint">—</div>
+                    <label class="p8-label">Reserva 2 · P máx ($)<input id="p8dl-p3-max" class="p8-input" type="number" step="any"></label>
+                    <label class="p8-label">Reserva 2 · P mín ($)<input id="p8dl-p3-min" class="p8-input" type="number" step="any"></label>
+                    <div class="p8dl-range-hint" id="p8dl-p3-hint">—</div>
+                    <label class="p8-label">Pool 2 · % mín vs BTC<input id="p8dl-p2-min-pct" class="p8-input" type="number" step="any" value="-20"></label>
+                    <label class="p8-label">Pool 2 · % máx vs BTC<input id="p8dl-p2-max-pct" class="p8-input" type="number" step="any" value="20"></label>
+                    <div class="p8dl-range-hint" id="p8dl-p2-hint">—</div>
+                </div>
+
+                <div id="p8dl-results" class="p8dl-results"></div>
+
+                <div class="p8dl-rule0">
+                    <h5>⛔ Checklist Regla #0 · Pre-despliegue</h5>
+                    <label><input type="checkbox" data-p8dl-check="q1"> ¿Acepto quedarme 100% en este activo si cae bajo el rango?</label>
+                    <label><input type="checkbox" data-p8dl-check="q2"> ¿Los fees son líquidos reales (NO recompensas bloqueadas ve3,3)?</label>
+                    <label><input type="checkbox" data-p8dl-check="q3"> ¿Guardo al menos 20–25% en USDC fuera de rango para el Escalón DCA 2?</label>
+                    <div id="p8dl-rule0-status" class="p8-status" style="margin:5px 0 0;"></div>
+                </div>
+            </div>
+
+            <div class="p8dl-section">
+                <div class="p8dl-section-head">
+                    <h4>📊 Gestor de pools Dual-LP</h4>
+                    <button type="button" id="p8dl-refresh-prices" class="p8-mini-btn">🔄 Actualizar precios</button>
+                </div>
+                <div class="p8dl-form" id="p8dl-pos-form">
+                    <div class="p8dl-grid3">
+                        <label class="p8-label">Tipo de cubeta
+                            <select id="p8dl-pos-bucket" class="p8-select" style="width:100%;">
+                                <option value="pool1">Pool 1 (DCA / USDC)</option>
+                                <option value="pool2">Pool 2 (Rotación / BTC)</option>
+                                <option value="reserve">Escalón DCA 2 (USDC)</option>
+                                <option value="satellite">Pool Satélite (Solo Fees)</option>
+                            </select>
+                        </label>
+                        <label class="p8-label">Par / Protocolo<input id="p8dl-pos-name" class="p8-input" type="text" placeholder="HYPE/USDC · ProjectX"></label>
+                        <label class="p8-label">Capital inicial ($)<input id="p8dl-pos-capital" class="p8-input" type="number" step="any"></label>
+                        <label class="p8-label">Valor actual del LP ($)<input id="p8dl-pos-value" class="p8-input" type="number" step="any"></label>
+                        <label class="p8-label">Rango mínimo ($)<input id="p8dl-pos-min" class="p8-input" type="number" step="any"></label>
+                        <label class="p8-label">Rango máximo ($)<input id="p8dl-pos-max" class="p8-input" type="number" step="any"></label>
+                        <label class="p8-label">Precio actual ($)<input id="p8dl-pos-price" class="p8-input" type="number" step="any"></label>
+                        <label class="p8-label">Fees acumulados ($)<input id="p8dl-pos-fees" class="p8-input" type="number" step="any" placeholder="0"></label>
+                    </div>
+                    <div class="p8dl-form-actions">
+                        <button type="button" id="p8dl-pos-add" class="p8dl-primary">+ Añadir posición</button>
+                        <button type="button" id="p8dl-pos-cancel" class="p8-mini-btn" hidden>Cancelar edición</button>
+                        <span id="p8dl-pos-status" class="p8-status" style="margin:0;"></span>
+                    </div>
+                </div>
+
+                <div class="p8-table-wrap">
+                    <table class="p8-table p8dl-table">
+                        <thead><tr><th>Cubeta</th><th>Par / Protocolo</th><th>Rango</th><th>Capital</th><th>Actual</th><th>Fees</th><th>PnL neto</th><th>Estado / Acción</th><th>Acciones</th></tr></thead>
+                        <tbody id="p8dl-pos-body"></tbody>
+                    </table>
+                </div>
+                <div id="p8dl-pos-summary" class="p8-status" style="margin-top:6px;"></div>
+
+                <div id="p8dl-fee-form" class="p8dl-fee-form" hidden>
+                    <h5 style="margin:0 0 6px;font-size:10px;color:#10b981;">+ Registrar cobro de fees</h5>
+                    <div class="p8dl-grid3">
+                        <label class="p8-label">Pool<select id="p8dl-fee-pool" class="p8-select" style="width:100%;"></select></label>
+                        <label class="p8-label">Importe ($)<input id="p8dl-fee-amount" class="p8-input" type="number" step="any" min="0"></label>
+                        <label class="p8-label">Fecha<input id="p8dl-fee-date" class="p8-input" type="date"></label>
+                        <label class="p8-label">Nota<input id="p8dl-fee-note" class="p8-input" type="text" placeholder="Cobro semanal"></label>
+                    </div>
+                    <div class="p8dl-form-actions">
+                        <button type="button" id="p8dl-fee-save" class="p8dl-primary">Guardar cobro</button>
+                        <button type="button" id="p8dl-fee-cancel" class="p8-mini-btn">Cancelar</button>
+                        <span id="p8dl-fee-status" class="p8-status" style="margin:0;"></span>
+                    </div>
+                </div>
+
+                <div class="p8dl-fee-log">
+                    <h5>Historial de cobros</h5>
+                    <div id="p8dl-fee-logs"></div>
+                </div>
+            </div>
+
+            <details id="p8dl-rules" class="p8dl-rules">
+                <summary>📋 Reglas operativas &amp; gestión de riesgo</summary>
+                <div class="p8dl-rules-body">
+                    <ol>
+                        <li><strong>Alta convicción:</strong> si no aceptas quedarte 100% en el activo bajo el rango, no despliegues.</li>
+                        <li><strong>Media geométrica:</strong> el llenado real promedia <code>√(Pmin·Pmax)</code>, no el precio de entrada.</li>
+                        <li><strong>No cerrar en el suelo:</strong> el IL solo se cristaliza al cerrar; activa el Escalón DCA 2.</li>
+                        <li><strong>Solo House Money en la satélite:</strong> 30% de fees cobrados, nunca capital base, en mid-caps de alto APR.</li>
+                        <li><strong>Mide PnL neto real:</strong> Valor actual + fees − capital inicial. Los fees solos son una ilusión.</li>
+                    </ol>
+                    <div class="p8dl-export">
+                        <button type="button" id="p8dl-export" class="p8-mini-btn">💾 Exportar Estrategia JSON</button>
+                        <button type="button" id="p8dl-import-btn" class="p8-mini-btn">📂 Importar JSON</button>
+                        <input id="p8dl-import" type="file" accept="application/json,.json" hidden>
+                    </div>
+                    <div id="p8dl-strategy-status" class="p8-status" style="margin:6px 0 0;"></div>
+                </div>
+            </details>
+        </div>
     `;
 
     document.body.appendChild(overlay);
@@ -24459,6 +25711,7 @@
     bindRangeCalculator();
     bindRiskTab();
     bindPositionsTab();
+    bindDualLP();
 
     // ------------------------------------------------------------------------
     // Sidebar 08 + dock
@@ -24533,9 +25786,12 @@
             activeTab: state.activeTab,
             pools: state.pools.length,
             positions: state.positions.length,
-            checklist: state.checklist
+            checklist: state.checklist,
+            dualPositions: state.duallp.positions.length,
+            dualFeeLogs: state.duallp.feeLogs.length,
+            dualFees: dualTotals().fees
         }),
-        storageKeys: { positions: POSITIONS_KEY, checklist: CHECKLIST_KEY }
+        storageKeys: { positions: POSITIONS_KEY, checklist: CHECKLIST_KEY, duallp: DUAL_KEY }
     });
 })();
 
