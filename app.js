@@ -34845,3 +34845,537 @@ window.CryptoSecurityEngine = (function initCryptoSecurityEngine() {
         ttlMs: TTL
     });
 })();
+
+// ============================================================================
+// PANEL 07 · PESTAÑA HABILIDADES WEB3 · MAPA INTERACTIVO DE 4 CUADRANTES
+// No modifica las pestañas existentes: añade pestaña, panel, estado y estilos.
+// Persistencia: localStorage · crypto_panel7_skills_v1
+// ============================================================================
+(function initPanel7SkillsExtension() {
+    'use strict';
+
+    const KEY = 'crypto_panel7_skills_v1';
+    const TAB_ID = 'p7s-tab';
+    const PANE_ID = 'p7s-pane';
+    const STYLE_ID = 'panel7-skills-style';
+    const MODAL_ID = 'panel7-golden-rules-modal';
+    const TABBAR_ID = 'p7m-tabbar';
+    const PANE3_ID = 'p7m-pane-3';
+
+    if (document.getElementById(TAB_ID) || document.getElementById(PANE_ID)) return;
+
+    const modal = document.getElementById(MODAL_ID);
+    const tabbar = document.getElementById(TABBAR_ID);
+    const pane3 = document.getElementById(PANE3_ID);
+    if (!modal || !tabbar || !pane3) return;
+
+    const QUADRANTS = {
+        elite: { label: '🏆 Élite', sub: 'Alto pago + muy útil', color: '#10b981' },
+        bridge: { label: '🔧 Puente Técnico', sub: 'Muy útil, base sólida', color: '#3b82f6' },
+        mirage: { label: '⚠️ Espejismo', sub: 'Alto pago, baja tracción', color: '#f59e0b' },
+        avoid: { label: '🚫 Comoditizado', sub: 'Baja utilidad, bajo pago', color: '#ef4444' }
+    };
+    const QUAD_ORDER = ['mirage', 'elite', 'avoid', 'bridge'];
+
+    const SKILLS = [
+        // Cuadrante Élite · alto pago + muy útil
+        { name: 'Smart contract auditing', quadrant: 'elite', x: 92, y: 96, note: 'Revisar lógica, permisos y vectores económicos antes de TVL real.' },
+        { name: 'Security engineering', quadrant: 'elite', x: 94, y: 88, note: 'Diseñar defensas, monitorización y respuesta a incidentes.' },
+        { name: 'MLRO / BSA officer', quadrant: 'elite', x: 88, y: 89, note: 'Oficial de cumplimiento AML/BSA; rol regulado y escaso.' },
+        { name: 'Protocol engineering', quadrant: 'elite', x: 82, y: 87, note: 'Diseñar mecanismos on-chain robustos y upgradeables.' },
+        { name: 'Quant development', quadrant: 'elite', x: 75, y: 86, note: 'Modelos, backtesting y ejecución sistemática.' },
+        { name: 'Market making', quadrant: 'elite', x: 66, y: 86, note: 'Cotizar liquidez y gestionar inventario y riesgo.' },
+        { name: 'Data engineering & science', quadrant: 'elite', x: 72, y: 83, note: 'Pipelines on-chain y modelos predictivos.' },
+        { name: 'Licensing & regulatory', quadrant: 'elite', x: 86, y: 79, note: 'Licencias VASP/MTL y relación con reguladores.' },
+        { name: 'Payments product', quadrant: 'elite', x: 88, y: 75, note: 'Producto de pagos con stablecoins y rieles fiat.' },
+        { name: 'ZK cryptography', quadrant: 'elite', x: 82, y: 73, note: 'Circuitos, pruebas y privacidad verificable.' },
+        { name: 'RWA structuring', quadrant: 'elite', x: 83, y: 70, note: 'Estructurar activos reales on-chain con legal y custodia.' },
+        { name: 'Legal counsel', quadrant: 'elite', x: 89, y: 70, note: 'Contratos, securities y cumplimiento transfronterizo.' },
+        { name: 'Machine learning', quadrant: 'elite', x: 74, y: 75, note: 'Modelos aplicados a riesgo, fraude y trading.' },
+        { name: 'Product management', quadrant: 'elite', x: 76, y: 72, note: 'Priorizar roadmap y traducir regulación en producto.' },
+        { name: 'Trading', quadrant: 'elite', x: 62, y: 76, note: 'Ejecución discrecional con gestión de riesgo.' },
+        { name: 'Compliance & AML', quadrant: 'elite', x: 92, y: 63, note: 'KYC/KYB, screening y reporting regulatorio.' },
+        { name: 'Solana / Rust / Solidity dev', quadrant: 'elite', x: 89, y: 56, note: 'Construir contratos y programas de alta calidad.' },
+        { name: 'AI agents', quadrant: 'elite', x: 81, y: 55, note: 'Automatizar investigación y operaciones con agentes.' },
+        { name: 'DeFi yield strategy', quadrant: 'elite', x: 63, y: 63, note: 'Componer rendimiento ajustado por riesgo e IL.' },
+        { name: 'Treasury', quadrant: 'elite', x: 71, y: 64, note: 'Gestionar liquidez, stablecoins y riesgo de contraparte.' },
+        { name: 'BD & partnerships', quadrant: 'elite', x: 81, y: 65, note: 'Cerrar acuerdos con protocolos, bancos y exchanges.' },
+        { name: 'Go / Backend development', quadrant: 'elite', x: 76, y: 61, note: 'APIs, indexación y servicios de baja latencia.' },
+        { name: 'OTC desk', quadrant: 'elite', x: 58, y: 59, note: 'Ejecutar bloques grandes con mínimo impacto.' },
+        { name: 'Front-end / Mobile dev', quadrant: 'elite', x: 58, y: 53, note: 'Interfaces de wallet, firma y experiencia segura.' },
+
+        // Cuadrante Puente Técnico · muy útil, base sólida
+        { name: 'Full-stack development', quadrant: 'bridge', x: 60, y: 45, note: 'Unir frontend, APIs y datos on-chain.' },
+        { name: 'DevOps', quadrant: 'bridge', x: 70, y: 48, note: 'Despliegue, observabilidad y seguridad de infraestructura.' },
+        { name: 'Python', quadrant: 'bridge', x: 59, y: 38, note: 'Automatización, datos y prototipos cuantitativos.' },
+        { name: 'Onchain analytics', quadrant: 'bridge', x: 69, y: 40, note: 'SQL/Dune y lectura de flujos on-chain.' },
+        { name: 'AI engineering', quadrant: 'bridge', x: 74, y: 38, note: 'Integrar LLMs y RAG en productos cripto.' },
+        { name: 'Tax & accounting', quadrant: 'bridge', x: 64, y: 38, note: 'Cost basis, reporting y cumplimiento fiscal.' },
+        { name: 'KYC / KYB', quadrant: 'bridge', x: 73, y: 43, note: 'Onboarding y verificación de usuarios y empresas.' },
+        { name: 'Fraud & risk', quadrant: 'bridge', x: 80, y: 43, note: 'Detección de abuso, colusión y riesgo operacional.' },
+        { name: 'Crypto research', quadrant: 'bridge', x: 61, y: 42, note: 'Tesis fundamentales y seguimiento de narrativas.' },
+        { name: 'Payments operations', quadrant: 'bridge', x: 82, y: 38, note: 'Conciliación, rieles y gestión de incidencias.' },
+        { name: 'Technical writing', quadrant: 'bridge', x: 57, y: 33, note: 'Documentación que reduce soporte y acelera adopción.' },
+        { name: 'KOL management', quadrant: 'bridge', x: 57, y: 26, note: 'Coordinar creadores y medir atribución.' },
+
+        // Cuadrante Espejismo · alto pago, baja tracción
+        { name: 'Tokenomics', quadrant: 'mirage', x: 38, y: 66, note: 'Diseñar supply y vesting; alto pago solo con ejecución real.' },
+        { name: 'Java', quadrant: 'mirage', x: 46, y: 55, note: 'Demanda enterprise limitada en el núcleo cripto.' },
+
+        // Cuadrante Comoditizado · evitar invertir tiempo
+        { name: 'Discord moderation', quadrant: 'avoid', x: 14, y: 7, note: 'Comoditizado y con poca palanca salarial.' },
+        { name: 'Translation', quadrant: 'avoid', x: 19, y: 10, note: 'Automatizable; usar como puente, no como destino.' },
+        { name: 'Ambassador programs', quadrant: 'avoid', x: 17, y: 13, note: 'Visibilidad sin compensación sólida.' },
+        { name: 'Memes & shitposting', quadrant: 'avoid', x: 27, y: 13, note: 'Alta rotación y difícil de monetizar.' },
+        { name: 'NFT / 3D art', quadrant: 'avoid', x: 17, y: 20, note: 'Mercado saturado y dependiente de tendencia.' },
+        { name: 'DAO governance', quadrant: 'avoid', x: 20, y: 25, note: 'Mucho tiempo y poca compensación directa.' },
+        { name: 'Video editing', quadrant: 'avoid', x: 30, y: 17, note: 'Comoditizado por herramientas y competencia global.' },
+        { name: 'Copywriting', quadrant: 'avoid', x: 28, y: 21, note: 'Saturado; especializarse en cripto y regulación.' },
+        { name: 'Content writing', quadrant: 'avoid', x: 36, y: 21, note: 'Bajo margen si no hay distribución propia.' },
+        { name: 'Community management', quadrant: 'avoid', x: 32, y: 27, note: 'Operativo y fácil de reemplazar.' },
+        { name: 'SEO', quadrant: 'avoid', x: 31, y: 29, note: 'Necesario, pero poco diferenciador en cripto.' },
+        { name: 'Motion design', quadrant: 'avoid', x: 39, y: 31, note: 'Útil, aunque no es núcleo de ingresos.' },
+        { name: 'NFT / Game dev', quadrant: 'avoid', x: 21, y: 41, note: 'Ciclos largos y mercado incierto.' },
+        { name: 'Customer support', quadrant: 'avoid', x: 34, y: 41, note: 'Alta demanda, baja palanca; automatizable.' }
+    ];
+
+    const COMBOS = [
+        {
+            title: '🤖 Ruta Quant & Automatización',
+            color: '#3b82f6',
+            skills: ['Python', 'Onchain analytics', 'Trading', 'AI agents'],
+            note: 'Automatiza research, ejecución y seguimiento on-chain.'
+        },
+        {
+            title: '⚖️ Ruta Fiscal, Riesgo & Tesorería',
+            color: '#f59e0b',
+            skills: ['Tax & accounting', 'Fraud & risk', 'Compliance & AML', 'Treasury'],
+            note: 'Cubre el frente fiscal, AML y tesorería de un negocio cripto.'
+        },
+        {
+            title: '🌊 Ruta Constructor DeFi',
+            color: '#10b981',
+            skills: ['Full-stack development', 'DeFi yield strategy', 'Solana / Rust / Solidity dev'],
+            note: 'Construye producto DeFi completo, del contrato a la interfaz.'
+        }
+    ];
+
+    const CYCLE = { pending: 'studying', studying: 'mastered', mastered: 'pending' };
+    const STATE_LABEL = { pending: 'Pendiente', studying: 'Estudiando', mastered: 'Dominada' };
+    const SKILL_BY_NAME = new Map(SKILLS.map((skill) => [skill.name, skill]));
+
+    let skillsState = loadState();
+    let activeFilter = 'all';
+    let search = '';
+    let skillsActive = false;
+
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (char) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[char]));
+    }
+
+    function loadState() {
+        const out = {};
+        try {
+            const parsed = JSON.parse(localStorage.getItem(KEY) || '{}');
+            const source = parsed && parsed.states && typeof parsed.states === 'object' ? parsed.states : parsed;
+            if (source && typeof source === 'object') {
+                SKILLS.forEach((skill) => {
+                    const value = source[skill.name];
+                    if (value === 'studying' || value === 'mastered') out[skill.name] = value;
+                });
+            }
+        } catch (error) {
+            // Sin estado previo.
+        }
+        return out;
+    }
+
+    function saveState() {
+        try {
+            localStorage.setItem(KEY, JSON.stringify({ states: skillsState, updatedAt: Date.now() }));
+        } catch (error) {
+            // localStorage no disponible.
+        }
+    }
+
+    function getStats() {
+        const selected = SKILLS.filter((skill) => skillsState[skill.name]);
+        const mastered = selected.filter((skill) => skillsState[skill.name] === 'mastered').length;
+        const studying = selected.filter((skill) => skillsState[skill.name] === 'studying').length;
+        const strategic = selected.filter((skill) => skill.quadrant === 'elite' || skill.quadrant === 'bridge').length;
+        return {
+            mastered,
+            studying,
+            selected: selected.length,
+            strategic,
+            focus: selected.length ? (strategic / selected.length) * 100 : 0
+        };
+    }
+
+    function renderKpis() {
+        const stats = getStats();
+        const set = (id, value) => {
+            const el = document.getElementById(id);
+            if (el) el.textContent = String(value);
+        };
+        set('p7s-kpi-mastered', stats.mastered);
+        set('p7s-kpi-studying', stats.studying);
+        set('p7s-kpi-focus', `${stats.focus.toFixed(0)}%`);
+        set('p7s-kpi-focus-sub', stats.selected
+            ? `${stats.strategic}/${stats.selected} en Élite o Puente`
+            : 'Marca habilidades para calcular');
+    }
+
+    function stateLabel(state) {
+        return STATE_LABEL[state] || STATE_LABEL.pending;
+    }
+
+    function chip(skill, mini) {
+        const state = skillsState[skill.name] || 'pending';
+        const mark = state === 'mastered' ? '✓' : (state === 'studying' ? '◐' : '○');
+        const next = CYCLE[state];
+        const title = `${skill.name} · Utilidad ${skill.x}/100 · Pago ${skill.y}/100 · ${skill.note} · Clic: ${stateLabel(next)}`;
+        return `<button type="button" class="p7s-chip is-${state}${mini ? ' p7s-chip-mini' : ''}" data-p7s-skill="${esc(skill.name)}" title="${esc(title)}" aria-label="${esc(skill.name)} · ${stateLabel(state)} · clic para ${stateLabel(next)}"><span class="p7s-chip-mark">${mark}</span><span class="p7s-chip-name">${esc(skill.name)}</span></button>`;
+    }
+
+    function matchesFilter(skill) {
+        if (activeFilter === 'mine' && !skillsState[skill.name]) return false;
+        if (activeFilter !== 'all' && activeFilter !== 'mine' && skill.quadrant !== activeFilter) return false;
+        if (search && !skill.name.toLowerCase().includes(search)) return false;
+        return true;
+    }
+
+    function renderGrid() {
+        const grid = document.getElementById('p7s-grid');
+        if (!grid) return;
+        grid.innerHTML = QUAD_ORDER.map((quadrant) => {
+            const meta = QUADRANTS[quadrant];
+            const all = SKILLS.filter((skill) => skill.quadrant === quadrant);
+            const visible = all
+                .filter(matchesFilter)
+                .sort((a, b) => (b.y - a.y) || (b.x - a.x));
+            const chips = visible.length
+                ? visible.map((skill) => chip(skill)).join('')
+                : '<span class="p7s-empty">Sin coincidencias</span>';
+            return `<section class="p7s-quad" data-quadrant="${quadrant}">
+                <div class="p7s-quad-head">
+                    <div>
+                        <strong style="color:${meta.color};">${esc(meta.label)}</strong>
+                        <span>${esc(meta.sub)}</span>
+                    </div>
+                    <span class="p7s-quad-count">${visible.length}/${all.length}</span>
+                </div>
+                <div class="p7s-chips">${chips}</div>
+            </section>`;
+        }).join('');
+    }
+
+    function renderCombos() {
+        const host = document.getElementById('p7s-combos');
+        if (!host) return;
+        host.innerHTML = COMBOS.map((combo) => {
+            const skills = combo.skills.map((name) => SKILL_BY_NAME.get(name)).filter(Boolean);
+            const done = skills.filter((skill) => skillsState[skill.name]).length;
+            const pct = skills.length ? (done / skills.length) * 100 : 0;
+            return `<div class="p7s-combo" style="border-color:${combo.color}55;">
+                <div class="p7s-combo-head">
+                    <strong>${esc(combo.title)}</strong>
+                    <span style="color:${combo.color};">${done}/${skills.length}</span>
+                </div>
+                <div class="p7s-combo-bar"><i style="width:${pct.toFixed(0)}%;background:${combo.color};"></i></div>
+                <div class="p7s-combo-skills">${skills.map((skill) => chip(skill, true)).join('')}</div>
+                <p>${esc(combo.note)}</p>
+            </div>`;
+        }).join('');
+    }
+
+    function updateFilters() {
+        const stats = getStats();
+        document.querySelectorAll('[data-p7s-filter]').forEach((button) => {
+            const filter = button.getAttribute('data-p7s-filter');
+            let count = SKILLS.length;
+            if (filter === 'mine') count = stats.selected;
+            else if (filter !== 'all') count = SKILLS.filter((skill) => skill.quadrant === filter).length;
+            const labels = {
+                all: 'Todas',
+                elite: '🏆 Élite',
+                bridge: '🔧 Puente Técnico',
+                mirage: '⚠️ Espejismo',
+                avoid: '🚫 Comoditizado',
+                mine: '⭐ Mis seleccionadas'
+            };
+            button.textContent = `${labels[filter] || filter} · ${count}`;
+            button.classList.toggle('is-active', filter === activeFilter);
+        });
+    }
+
+    function renderAll() {
+        renderKpis();
+        renderGrid();
+        renderCombos();
+        updateFilters();
+    }
+
+    function cycleSkill(name) {
+        if (!SKILL_BY_NAME.has(name)) return;
+        const current = skillsState[name] || 'pending';
+        const next = CYCLE[current];
+        if (next === 'pending') delete skillsState[name];
+        else skillsState[name] = next;
+        saveState();
+        const status = document.getElementById('p7s-status');
+        if (status) {
+            const color = next === 'mastered' ? '#10b981' : (next === 'studying' ? '#f59e0b' : '#9ca3af');
+            status.textContent = `${name} → ${stateLabel(next)} · guardado en localStorage`;
+            status.style.color = color;
+        }
+        renderAll();
+        const nextButton = document.querySelector(`[data-p7s-skill="${window.CSS && CSS.escape ? CSS.escape(name) : name}"]`);
+        if (nextButton) nextButton.focus({ preventScroll: true });
+    }
+
+    function showSkills() {
+        skillsActive = true;
+        ['p7m-pane-1', 'p7m-pane-2', 'p7m-pane-3', 'p7j-pane'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) el.style.display = 'none';
+        });
+        const pane = document.getElementById(PANE_ID);
+        if (pane) pane.style.display = 'block';
+        document.querySelectorAll('#p7m-tabbar .p7m-tab').forEach((button) => {
+            button.classList.toggle('is-active', button === tab);
+        });
+        renderAll();
+    }
+
+    function hideSkills() {
+        skillsActive = false;
+        const pane = document.getElementById(PANE_ID);
+        if (pane) pane.style.display = 'none';
+        const tab = document.getElementById(TAB_ID);
+        if (tab) tab.classList.remove('is-active');
+    }
+
+    // ------------------------------------------------------------------------
+    // Estilos
+    // ------------------------------------------------------------------------
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        .p7s-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
+        .p7s-title { font-size:16px; font-weight:800; color:#f59e0b; line-height:1.2; }
+        .p7s-sub { font-size:10px; color:#9ca3af; margin-top:2px; }
+        .p7s-persist { font-size:9px; color:#6b7280; text-align:right; line-height:1.55; }
+        .p7s-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:7px; margin-bottom:10px; }
+        .p7s-kpi { background:#111827; border:1px solid #1f2937; border-radius:8px; padding:8px 10px; }
+        .p7s-kpi span { display:block; font-size:8.5px; text-transform:uppercase; letter-spacing:.04em; color:#9ca3af; }
+        .p7s-kpi strong { display:block; font-size:20px; line-height:1.15; margin-top:2px; color:#fff; }
+        .p7s-kpi small { display:block; font-size:8.5px; color:#6b7280; margin-top:2px; }
+        #p7s-kpi-mastered { color:#10b981; }
+        #p7s-kpi-studying { color:#f59e0b; }
+        #p7s-kpi-focus { color:#3b82f6; }
+        .p7s-reality { background:#111827; border:1px solid #1f2937; border-radius:8px; padding:7px 10px; margin-bottom:10px; }
+        .p7s-reality summary { cursor:pointer; font-size:10px; font-weight:700; color:#f59e0b; list-style:none; }
+        .p7s-reality summary::-webkit-details-marker { display:none; }
+        .p7s-reality summary::before { content:'▸ '; }
+        .p7s-reality[open] summary::before { content:'▾ '; }
+        .p7s-reality p { margin:7px 0 0; font-size:9.5px; line-height:1.55; color:#cbd5e1; }
+        .p7s-controls { display:flex; gap:7px; align-items:center; flex-wrap:wrap; margin-bottom:9px; }
+        .p7s-search { flex:1 1 210px; min-width:180px; display:flex; align-items:center; gap:6px; background:#0b0e14; border:1px solid #374151; border-radius:6px; padding:0 8px; height:31px; }
+        .p7s-search input { flex:1; min-width:0; background:transparent; border:none; outline:none; color:#e5e7eb; font-size:10.5px; height:29px; }
+        .p7s-filters { display:flex; gap:4px; flex-wrap:wrap; }
+        .p7s-filter { background:#151924; color:#d1d5db; border:1px solid #374151; border-radius:99px; padding:4px 8px; font-size:9px; font-weight:700; cursor:pointer; }
+        .p7s-filter:hover { border-color:#f59e0b; color:#fcd34d; }
+        .p7s-filter.is-active { background:#f59e0b; color:#000; border-color:#f59e0b; }
+        .p7s-status { font-size:9px; color:#9ca3af; margin-bottom:8px; min-height:13px; line-height:1.4; }
+        .p7s-map { position:relative; background:#0b0e14; border:1px solid #1f2937; border-radius:10px; padding:20px 25px 22px; margin-bottom:12px; }
+        .p7s-axis { position:absolute; font-size:8px; letter-spacing:.08em; color:#6b7280; font-weight:800; text-transform:uppercase; }
+        .p7s-axis-top { top:5px; left:50%; transform:translateX(-50%); }
+        .p7s-axis-bottom { bottom:5px; left:50%; transform:translateX(-50%); }
+        .p7s-axis-left { left:4px; top:50%; transform:translateY(-50%) rotate(-90deg); transform-origin:center; }
+        .p7s-axis-right { right:4px; top:50%; transform:translateY(-50%) rotate(90deg); transform-origin:center; }
+        .p7s-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+        .p7s-quad { background:#111827; border:1px solid #1f2937; border-radius:8px; padding:8px; min-height:190px; min-width:0; }
+        .p7s-quad[data-quadrant="elite"] { border-color:rgba(16,185,129,.35); }
+        .p7s-quad[data-quadrant="bridge"] { border-color:rgba(59,130,246,.35); }
+        .p7s-quad[data-quadrant="mirage"] { border-color:rgba(245,158,11,.35); }
+        .p7s-quad[data-quadrant="avoid"] { border-color:rgba(239,68,68,.30); }
+        .p7s-quad-head { display:flex; justify-content:space-between; align-items:flex-start; gap:6px; border-bottom:1px solid #1f2937; padding-bottom:5px; margin-bottom:6px; }
+        .p7s-quad-head strong { display:block; font-size:10px; }
+        .p7s-quad-head span { display:block; font-size:8.5px; color:#6b7280; }
+        .p7s-quad-count { color:#9ca3af !important; font-size:8px !important; font-weight:700; white-space:nowrap; background:#0b0e14; border:1px solid #374151; border-radius:99px; padding:1px 5px; }
+        .p7s-chips { display:flex; flex-wrap:wrap; gap:3px; align-content:flex-start; }
+        .p7s-chip { display:inline-flex; align-items:center; gap:3px; max-width:100%; background:#0b0e14; color:#9ca3af; border:1px solid #374151; border-radius:99px; padding:2px 6px; font-size:8.6px; line-height:1.2; cursor:pointer; text-align:left; font-family:inherit; }
+        .p7s-chip:hover { filter:brightness(1.25); border-color:#f59e0b; }
+        .p7s-chip.is-studying { color:#fcd34d; border-color:rgba(245,158,11,.5); background:rgba(245,158,11,.08); }
+        .p7s-chip.is-mastered { color:#6ee7b7; border-color:rgba(16,185,129,.5); background:rgba(16,185,129,.09); }
+        .p7s-chip-mark { font-size:9px; font-weight:800; flex:0 0 auto; }
+        .p7s-chip-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:150px; }
+        .p7s-chip-mini .p7s-chip-name { max-width:130px; }
+        .p7s-empty { font-size:9px; color:#6b7280; font-style:italic; }
+        .p7s-combos-title { display:flex; justify-content:space-between; align-items:baseline; gap:8px; flex-wrap:wrap; margin:2px 0 7px; }
+        .p7s-combos-title strong { font-size:12px; color:#f59e0b; }
+        .p7s-combos-title span { font-size:9px; color:#6b7280; }
+        .p7s-combos { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:8px; }
+        .p7s-combo { background:#111827; border:1px solid #1f2937; border-radius:8px; padding:9px; }
+        .p7s-combo-head { display:flex; justify-content:space-between; align-items:baseline; gap:6px; }
+        .p7s-combo-head strong { font-size:10px; color:#e5e7eb; }
+        .p7s-combo-head span { font-size:10px; font-weight:800; }
+        .p7s-combo-bar { height:5px; background:#0b0e14; border:1px solid #1f2937; border-radius:99px; overflow:hidden; margin:6px 0; }
+        .p7s-combo-bar i { display:block; height:100%; border-radius:99px; transition:width .2s ease; }
+        .p7s-combo-skills { display:flex; flex-wrap:wrap; gap:3px; }
+        .p7s-combo p { margin:6px 0 0; font-size:8.8px; color:#9ca3af; line-height:1.45; }
+        .p7s-foot { margin-top:9px; font-size:8.8px; color:#6b7280; line-height:1.5; }
+        @media (max-width: 760px) {
+            .p7s-grid { grid-template-columns:1fr; }
+            .p7s-axis-left, .p7s-axis-right { display:none; }
+            .p7s-map { padding:22px 12px 24px; }
+            .p7s-chip-name { max-width:125px; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    // ------------------------------------------------------------------------
+    // Pestaña y panel
+    // ------------------------------------------------------------------------
+    const tab = document.createElement('button');
+    tab.id = TAB_ID;
+    tab.type = 'button';
+    tab.className = 'p7m-tab';
+    tab.setAttribute('data-p7s-tab', 'skills');
+    tab.innerHTML = '🎯 Habilidades Web3';
+    tab.title = 'Mapa interactivo de habilidades cripto por cuadrantes';
+    const rainbowTab = tabbar.querySelector('[data-p7m-tab="3"]');
+    if (rainbowTab) rainbowTab.insertAdjacentElement('afterend', tab);
+    else tabbar.appendChild(tab);
+
+    const pane = document.createElement('div');
+    pane.id = PANE_ID;
+    pane.style.display = 'none';
+    pane.innerHTML = `
+        <div class="p7s-head">
+            <div>
+                <div class="p7s-title">🎯 Mapa interactivo de habilidades cripto</div>
+                <div class="p7s-sub">${SKILLS.length} habilidades del catálogo · 4 cuadrantes · clic para ciclar estado</div>
+            </div>
+            <div class="p7s-persist">Persistencia local<br /><code style="color:#9ca3af;">${KEY}</code></div>
+        </div>
+
+        <div class="p7s-kpis">
+            <div class="p7s-kpi"><span>🟢 Dominadas</span><strong id="p7s-kpi-mastered">0</strong><small>de ${SKILLS.length} habilidades</small></div>
+            <div class="p7s-kpi"><span>🟡 En estudio</span><strong id="p7s-kpi-studying">0</strong><small>marcadas ahora</small></div>
+            <div class="p7s-kpi"><span>⚡ Enfoque estratégico</span><strong id="p7s-kpi-focus">0%</strong><small id="p7s-kpi-focus-sub">Marca habilidades para calcular</small></div>
+            <div class="p7s-kpi"><span>Total del mapa</span><strong id="p7s-kpi-total">${SKILLS.length}</strong><small>habilidades base</small></div>
+        </div>
+
+        <details class="p7s-reality">
+            <summary>ℹ️ Nota de Realidad</summary>
+            <p>La línea horizontal del mapa original (~$150k/año) deja en la zona media a habilidades de altísimo valor como Python, Onchain Analytics, AI Engineering y Tax &amp; Accounting. El mayor apalancamiento no está en memorizar una sola, sino en combinar el cuadrante Puente con el cuadrante Élite.</p>
+        </details>
+
+        <div class="p7s-controls">
+            <label class="p7s-search" for="p7s-search">
+                <span aria-hidden="true">🔎</span>
+                <input id="p7s-search" type="search" placeholder="Buscar habilidad…" autocomplete="off" spellcheck="false" />
+            </label>
+            <div class="p7s-filters" id="p7s-filters">
+                <button type="button" class="p7s-filter" data-p7s-filter="all">Todas · ${SKILLS.length}</button>
+                <button type="button" class="p7s-filter" data-p7s-filter="elite">🏆 Élite · 0</button>
+                <button type="button" class="p7s-filter" data-p7s-filter="bridge">🔧 Puente Técnico · 0</button>
+                <button type="button" class="p7s-filter" data-p7s-filter="mirage">⚠️ Espejismo · 0</button>
+                <button type="button" class="p7s-filter" data-p7s-filter="avoid">🚫 Comoditizado · 0</button>
+                <button type="button" class="p7s-filter" data-p7s-filter="mine">⭐ Mis seleccionadas · 0</button>
+            </div>
+        </div>
+        <div id="p7s-status" class="p7s-status">Clic en una habilidad para ciclar Pendiente → Estudiando → Dominada. Mantén el cursor para ver la nota táctica.</div>
+
+        <div class="p7s-map">
+            <span class="p7s-axis p7s-axis-top">ALTO PAGO</span>
+            <span class="p7s-axis p7s-axis-bottom">BAJO PAGO</span>
+            <span class="p7s-axis p7s-axis-left">MENOR UTILIDAD</span>
+            <span class="p7s-axis p7s-axis-right">ALTA UTILIDAD</span>
+            <div id="p7s-grid" class="p7s-grid"></div>
+        </div>
+
+        <div class="p7s-combos-title">
+            <strong>🌉 Puentes de Oro · combos híbridos de alto valor</strong>
+            <span>Cuántas piezas de cada ruta ya tienes en estudio o dominadas</span>
+        </div>
+        <div id="p7s-combos" class="p7s-combos"></div>
+        <div class="p7s-foot">🟢 Dominada · 🟡 Estudiando · ⚪ Pendiente. Haz clic en cualquier chip para actualizar tu progreso; se guarda al instante en este navegador.</div>
+    `;
+    pane3.insertAdjacentElement('afterend', pane);
+
+    // ------------------------------------------------------------------------
+    // Eventos
+    // ------------------------------------------------------------------------
+    tab.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        showSkills();
+    });
+
+    document.querySelectorAll('#p7m-tabbar .p7m-tab').forEach((button) => {
+        if (button === tab) return;
+        button.addEventListener('click', hideSkills);
+    });
+
+    const grid = document.getElementById('p7s-grid');
+    const combos = document.getElementById('p7s-combos');
+    if (grid) {
+        grid.addEventListener('click', (event) => {
+            const chipButton = event.target.closest('[data-p7s-skill]');
+            if (chipButton) cycleSkill(chipButton.getAttribute('data-p7s-skill'));
+        });
+    }
+    if (combos) {
+        combos.addEventListener('click', (event) => {
+            const chipButton = event.target.closest('[data-p7s-skill]');
+            if (chipButton) cycleSkill(chipButton.getAttribute('data-p7s-skill'));
+        });
+    }
+
+    const searchInput = document.getElementById('p7s-search');
+    if (searchInput) {
+        searchInput.addEventListener('input', () => {
+            search = searchInput.value.trim().toLowerCase();
+            renderGrid();
+        });
+    }
+
+    const filters = document.getElementById('p7s-filters');
+    if (filters) {
+        filters.addEventListener('click', (event) => {
+            const button = event.target.closest('[data-p7s-filter]');
+            if (!button) return;
+            activeFilter = button.getAttribute('data-p7s-filter') || 'all';
+            renderGrid();
+            updateFilters();
+        });
+    }
+
+    const modalObserver = new MutationObserver(() => {
+        if (modal.style.display !== 'block') return;
+        window.setTimeout(hideSkills, 0);
+    });
+    modalObserver.observe(modal, { attributes: true, attributeFilter: ['style'] });
+
+    try {
+        if (!localStorage.getItem(KEY)) saveState();
+    } catch (error) {
+        // localStorage no disponible.
+    }
+    renderAll();
+
+    window.Panel7Skills = Object.freeze({
+        open: () => {
+            if (typeof window.openPanel7GoldenRules === 'function') window.openPanel7GoldenRules();
+            window.setTimeout(showSkills, 80);
+        },
+        storageKey: KEY,
+        total: SKILLS.length,
+        getState: () => ({ ...skillsState })
+    });
+})();
