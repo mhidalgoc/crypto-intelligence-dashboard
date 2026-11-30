@@ -35379,3 +35379,668 @@ window.CryptoSecurityEngine = (function initCryptoSecurityEngine() {
         getState: () => ({ ...skillsState })
     });
 })();
+
+// ============================================================================
+// PANEL 07 · PESTAÑA ESTRATEGIAS · MAPA EDGE VS. HYPE (40 ESTRATEGIAS)
+// No modifica las pestañas existentes: añade pestaña, panel, estado y estilos.
+// Persistencia: localStorage · crypto_panel7_strategies_v1
+// ============================================================================
+(function initPanel7StrategiesExtension() {
+    'use strict';
+
+    const KEY = 'crypto_panel7_strategies_v1';
+    const TAB_ID = 'p7t-tab';
+    const PANE_ID = 'p7t-pane';
+    const STYLE_ID = 'panel7-strategies-style';
+    const MODAL_ID = 'panel7-golden-rules-modal';
+    const TABBAR_ID = 'p7m-tabbar';
+    const PANE3_ID = 'p7m-pane-3';
+
+    if (document.getElementById(TAB_ID) || document.getElementById(PANE_ID)) return;
+
+    const modal = document.getElementById(MODAL_ID);
+    const tabbar = document.getElementById(TABBAR_ID);
+    const pane3 = document.getElementById(PANE3_ID);
+    if (!modal || !tabbar || !pane3) return;
+
+    const QUADRANTS = {
+        hard_profitable: { label: '🏆 Difícil + Rentable', sub: 'Motor de edge', color: '#10b981' },
+        easy_profitable: { label: '🛡️ Base + Rentable', sub: 'Cimientos y bajo ruido', color: '#3b82f6' },
+        hard_hype: { label: '⚠️ Difícil + Hype', sub: 'Alta subjetividad', color: '#f59e0b' },
+        easy_hype: { label: '🚫 Trampas Retail', sub: 'Cementerio de cuentas', color: '#ef4444' }
+    };
+    const QUAD_ORDER = ['hard_hype', 'hard_profitable', 'easy_hype', 'easy_profitable'];
+
+    const TYPE_LABEL = {
+        strategy: 'Estrategia',
+        foundation: 'Cimiento',
+        filter: 'Filtro',
+        trap: 'Trampa'
+    };
+
+    const STRATEGIES = [
+        // 🏆 Difícil de dominar + Rentable
+        { name: 'Market making', quadrant: 'hard_profitable', type: 'strategy', note: 'Institucional; exige capital, velocidad e inventario neutral.' },
+        { name: 'Stat arb', quadrant: 'hard_profitable', type: 'strategy', note: 'Arbitraje estadístico cuantitativo; requiere modelado matemático.' },
+        { name: 'Pairs trading', quadrant: 'hard_profitable', type: 'strategy', note: 'Long activo fuerte / Short activo débil para reducir riesgo de mercado.' },
+        { name: 'Order flow', quadrant: 'hard_profitable', type: 'strategy', note: 'Lectura de agresividad compradora/vendedora, CVD y libro de órdenes.' },
+        { name: 'Trend following', quadrant: 'hard_profitable', type: 'strategy', note: 'Seguir tendencias confirmadas en 4H/1D dejando correr ganancias.' },
+        { name: 'Funding rate arb', quadrant: 'hard_profitable', type: 'strategy', note: 'Delta-neutral cobrando tasas de financiación extremas.' },
+        { name: 'Basis trading', quadrant: 'hard_profitable', type: 'strategy', note: 'Capturar diferencial entre Spot y Futuros.' },
+        { name: 'Volume profile', quadrant: 'hard_profitable', type: 'filter', note: 'Identificar zonas de alto volumen institucional, POC y vacíos de liquidez.' },
+        { name: 'Market structure', quadrant: 'hard_profitable', type: 'foundation', note: 'Lectura limpia de BOS, CHoCH, máximos y mínimos relevantes.' },
+        { name: 'Mean reversion', quadrant: 'hard_profitable', type: 'strategy', note: 'Operar regresiones a la media o VWAP en extremos estadísticos.' },
+        { name: 'Supply & demand', quadrant: 'hard_profitable', type: 'strategy', note: 'Zonas de desequilibrio institucional donde el precio expulsó con fuerza.' },
+        { name: 'Price action', quadrant: 'hard_profitable', type: 'strategy', note: 'Lectura pura de velas, rechazos y absorción en niveles clave.' },
+        { name: 'Wyckoff', quadrant: 'hard_profitable', type: 'strategy', note: 'Fases de acumulación, manipulación/spring y distribución.' },
+        { name: 'Scalping', quadrant: 'hard_profitable', type: 'strategy', note: 'Alta exigencia mental y alto desgaste por comisiones/slippage.' },
+        { name: 'Swing trading', quadrant: 'hard_profitable', type: 'strategy', note: 'Operaciones de días/semanas en 4H–1D; menor ruido y mejor balance vida/rendimiento.' },
+
+        // 🛡️ Fácil de empezar + Rentable / cimientos
+        { name: 'Risk management (1% rule)', quadrant: 'easy_profitable', type: 'foundation', note: 'Cimiento #1: limitar riesgo por operación garantiza supervivencia.' },
+        { name: 'Buy & hold BTC', quadrant: 'easy_profitable', type: 'strategy', note: 'Benchmark histórico más difícil de batir a largo plazo.' },
+        { name: 'Journaling', quadrant: 'easy_profitable', type: 'foundation', note: 'Registrar trades y autopsias; donde realmente nace la mejora estadística.' },
+        { name: 'DCA', quadrant: 'easy_profitable', type: 'foundation', note: 'Acumulación periódica eliminando el estrés de adivinar el suelo exacto.' },
+        { name: 'Range trading', quadrant: 'easy_profitable', type: 'strategy', note: 'Comprar soporte y vender resistencia en mercados laterales claros.' },
+        { name: 'VWAP', quadrant: 'easy_profitable', type: 'filter', note: 'Referencia objetiva del precio promedio ponderado por volumen institucional.' },
+        { name: 'MA crossover', quadrant: 'easy_profitable', type: 'strategy', note: 'Filtro tendencial simple; útil en tendencias largas, malo en rangos.' },
+        { name: 'Options selling', quadrant: 'easy_profitable', type: 'strategy', note: '⚠️ Parece fácil por su alto Win Rate cobrando primas, pero conlleva alto riesgo de cola en movimientos extremos si no se cubre.' },
+
+        // ⚠️ Difícil + Hype
+        { name: 'Gann fans', quadrant: 'hard_hype', type: 'filter', note: 'Herramienta geométrica altamente subjetiva y difícil de estandarizar.' },
+        { name: 'Elliott Wave', quadrant: 'hard_hype', type: 'strategy', note: 'Cada analista cuenta ondas distintas sobre el mismo gráfico.' },
+        { name: 'News trading', quadrant: 'hard_hype', type: 'strategy', note: 'Los algoritmos institucionales ejecutan milisegundos antes que el retail.' },
+        { name: 'Liquidation hunting', quadrant: 'hard_hype', type: 'filter', note: 'Útil como contexto de zonas magnéticas, peligroso operarlo a ciegas.' },
+        { name: 'ICT', quadrant: 'hard_hype', type: 'filter', note: '⚠️ Evitar jerga sobrecomplicada en 1m; rescatar solo estructura y liquidez.' },
+        { name: 'SMC', quadrant: 'hard_hype', type: 'filter', note: '⚠️ Su valor real equivale a Market Structure + Supply & Demand + Liquidez.' },
+
+        // 🚫 Fácil + Hype / cementerio retail
+        { name: 'Revenge trading', quadrant: 'easy_hype', type: 'trap', note: 'Operar por rabia tras una pérdida; destrucción rápida de cuenta.' },
+        { name: 'Martingale', quadrant: 'easy_hype', type: 'trap', note: 'Doblar posición en pérdida hasta sufrir una liquidación total.' },
+        { name: '100x scalping', quadrant: 'easy_hype', type: 'trap', note: 'El ruido normal del mercado y las comisiones garantizan liquidación.' },
+        { name: 'Telegram calls', quadrant: 'easy_hype', type: 'trap', note: 'Entras tarde sirviendo como liquidez de salida para quien publica.' },
+        { name: 'Signal groups', quadrant: 'easy_hype', type: 'trap', note: 'Crea dependencia ciega sin desarrollar criterio propio.' },
+        { name: 'Influencer alpha', quadrant: 'easy_hype', type: 'trap', note: 'Conflictos de interés y entradas tardías en plena distribución.' },
+        { name: 'Copy trading', quadrant: 'easy_hype', type: 'trap', note: 'Suele copiarse tras rachas de suerte justo antes de un drawdown fuerte.' },
+        { name: 'Prop firm challenges', quadrant: 'easy_hype', type: 'trap', note: 'Reglas diseñadas para cobrar fees de reintentos a traders impacientes.' },
+        { name: 'Grid bots', quadrant: 'easy_hype', type: 'trap', note: '⚠️ Funcionan solo en rangos laterales claros; peligrosos si rompe tendencia.' },
+        { name: 'RSI divergence', quadrant: 'easy_hype', type: 'filter', note: '⚠️ Mala como estrategia aislada; excelente como filtro/confluencia en 4H/1D.' },
+        { name: 'Fibonacci', quadrant: 'easy_hype', type: 'filter', note: '⚠️ Inútil por sí solo; útil únicamente en confluencia con estructura y volumen.' }
+    ];
+
+    const BY_NAME = new Map(STRATEGIES.map((strategy) => [strategy.name, strategy]));
+    const FOUNDATIONS = ['Risk management (1% rule)', 'Journaling', 'DCA', 'VWAP'];
+    const CYCLE = { unassigned: 'core', core: 'filter', filter: 'banned', banned: 'unassigned' };
+    const STATE_LABEL = { unassigned: 'Sin asignar', core: 'Core Activo', filter: 'Solo Filtro/Confluencia', banned: 'Prohibida' };
+    const STATE_MARK = { unassigned: '○', core: '●', filter: '◐', banned: '✕' };
+
+    const PRESET_CORE = ['Risk management (1% rule)', 'Journaling', 'DCA', 'VWAP', 'Swing trading', 'Market structure', 'Volume profile'];
+    const PRESET_FILTER = ['RSI divergence', 'Fibonacci'];
+    const PRESET_BANNED = ['Revenge trading', 'Martingale', '100x scalping', 'Telegram calls', 'Signal groups', 'Influencer alpha'];
+
+    let strategyState = loadState();
+    let activeFilter = 'all';
+    let search = '';
+    let strategiesActive = false;
+    let currentDetail = '';
+
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (char) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[char]));
+    }
+
+    function loadState() {
+        const out = {};
+        try {
+            const parsed = JSON.parse(localStorage.getItem(KEY) || '{}');
+            const source = parsed && parsed.states && typeof parsed.states === 'object' ? parsed.states : parsed;
+            if (source && typeof source === 'object') {
+                STRATEGIES.forEach((strategy) => {
+                    const value = source[strategy.name];
+                    if (value === 'core' || value === 'filter' || value === 'banned') out[strategy.name] = value;
+                });
+            }
+        } catch (error) {
+            // Sin estado previo.
+        }
+        return out;
+    }
+
+    function saveState() {
+        try {
+            localStorage.setItem(KEY, JSON.stringify({ states: strategyState, updatedAt: Date.now() }));
+        } catch (error) {
+            // localStorage no disponible.
+        }
+    }
+
+    function metaOf(strategy) {
+        return QUADRANTS[strategy.quadrant] || QUADRANTS.hard_profitable;
+    }
+
+    function stateLabel(state) {
+        return STATE_LABEL[state] || STATE_LABEL.unassigned;
+    }
+
+    function getAudit() {
+        const foundationsActive = FOUNDATIONS.filter((name) => strategyState[name] === 'core').length;
+        const engine = STRATEGIES.filter((strategy) => strategy.quadrant === 'hard_profitable' && strategyState[strategy.name] === 'core').length;
+        const hype = STRATEGIES.filter((strategy) => (strategy.quadrant === 'hard_hype' || strategy.quadrant === 'easy_hype') && strategyState[strategy.name] === 'core').length;
+        const assigned = STRATEGIES.filter((strategy) => strategyState[strategy.name]).length;
+        return { foundationsActive, engine, hype, assigned };
+    }
+
+    function renderKpis() {
+        const audit = getAudit();
+        const set = (id, value) => {
+            const el = document.getElementById(id);
+            if (el) el.textContent = String(value);
+        };
+        set('p7t-kpi-foundations', `${audit.foundationsActive}/4`);
+        set('p7t-kpi-engine', audit.engine);
+        const engineSub = document.getElementById('p7t-kpi-engine-sub');
+        if (engineSub) {
+            engineSub.textContent = audit.engine > 3
+                ? '⚠️ Enfoque: mejor dominar 1–2 motores principales'
+                : 'Core activo en Difícil + Rentable';
+            engineSub.style.color = audit.engine > 3 ? '#f59e0b' : '#6b7280';
+        }
+        const hype = document.getElementById('p7t-kpi-hype');
+        const hypeSub = document.getElementById('p7t-kpi-hype-sub');
+        if (audit.hype > 0) {
+            if (hype) {
+                hype.textContent = '🔴 Hype activo';
+                hype.style.color = '#ef4444';
+            }
+            if (hypeSub) {
+                hypeSub.textContent = `${audit.hype} estrategia(s) de hype en Core Activo`;
+                hypeSub.style.color = '#fca5a5';
+            }
+        } else {
+            if (hype) {
+                hype.textContent = '🟢 0% Riesgo';
+                hype.style.color = '#10b981';
+            }
+            if (hypeSub) {
+                hypeSub.textContent = 'Sin estrategias de hype en Core';
+                hypeSub.style.color = '#6b7280';
+            }
+        }
+    }
+
+    function chip(strategy, mini) {
+        const state = strategyState[strategy.name] || 'unassigned';
+        const next = CYCLE[state];
+        const note = `${strategy.name} · ${metaOf(strategy).label} · ${TYPE_LABEL[strategy.type] || strategy.type} · ${stateLabel(state)} · Clic: ${stateLabel(next)}`;
+        const info = mini ? '' : `<button type="button" class="p7t-info" data-p7t-info="${esc(strategy.name)}" title="Ver nota táctica">ℹ️</button>`;
+        return `<span class="p7t-chip-wrap">
+            <button type="button" class="p7t-chip is-${state}${mini ? ' p7t-chip-mini' : ''}" data-p7t-cycle="${esc(strategy.name)}" title="${esc(note)}" aria-label="${esc(note)}"><span class="p7t-chip-mark">${STATE_MARK[state]}</span><span class="p7t-chip-name">${esc(strategy.name)}</span></button>
+            ${info}
+        </span>`;
+    }
+
+    function matchesFilter(strategy) {
+        if (activeFilter === 'mine' && !strategyState[strategy.name]) return false;
+        if (activeFilter !== 'all' && activeFilter !== 'mine' && strategy.quadrant !== activeFilter) return false;
+        if (search && !strategy.name.toLowerCase().includes(search)) return false;
+        return true;
+    }
+
+    function renderGrid() {
+        const grid = document.getElementById('p7t-grid');
+        if (!grid) return;
+        grid.innerHTML = QUAD_ORDER.map((quadrant) => {
+            const meta = QUADRANTS[quadrant];
+            const all = STRATEGIES.filter((strategy) => strategy.quadrant === quadrant);
+            const visible = all.filter(matchesFilter);
+            const chips = visible.length
+                ? visible.map((strategy) => chip(strategy)).join('')
+                : '<span class="p7t-empty">Sin coincidencias</span>';
+            return `<section class="p7t-quad" data-quadrant="${quadrant}">
+                <div class="p7t-quad-head">
+                    <div>
+                        <strong style="color:${meta.color};">${esc(meta.label)}</strong>
+                        <span>${esc(meta.sub)}</span>
+                    </div>
+                    <span class="p7t-quad-count">${visible.length}/${all.length}</span>
+                </div>
+                <div class="p7t-chips">${chips}</div>
+            </section>`;
+        }).join('');
+    }
+
+    function stackChips(list, emptyText) {
+        if (!list.length) return `<span class="p7t-empty">${esc(emptyText)}</span>`;
+        return list.map((strategy) => chip(strategy, true)).join('');
+    }
+
+    function renderStack() {
+        const base = STRATEGIES.filter((strategy) => strategy.quadrant === 'easy_profitable' && strategyState[strategy.name] === 'core');
+        const engine = STRATEGIES.filter((strategy) => strategy.quadrant === 'hard_profitable' && strategyState[strategy.name] === 'core');
+        const filters = STRATEGIES.filter((strategy) => strategyState[strategy.name] === 'filter');
+        const banned = STRATEGIES.filter((strategy) => strategyState[strategy.name] === 'banned');
+        const baseHost = document.getElementById('p7t-level-base');
+        const engineHost = document.getElementById('p7t-level-engine');
+        const filtersHost = document.getElementById('p7t-level-filters');
+        const bannedHost = document.getElementById('p7t-level-banned');
+        if (baseHost) baseHost.innerHTML = stackChips(base, 'Marca cimientos como Core Activo en Base + Rentable.');
+        if (engineHost) engineHost.innerHTML = stackChips(engine, 'Marca tu motor principal en Difícil + Rentable.');
+        if (filtersHost) filtersHost.innerHTML = stackChips(filters, 'Sin confluencias marcadas como Solo Filtro.');
+        if (bannedHost) bannedHost.innerHTML = stackChips(banned, 'Sin estrategias prohibidas. La lista negra está vacía.');
+    }
+
+    function updateFilters() {
+        const audit = getAudit();
+        document.querySelectorAll('[data-p7t-filter]').forEach((button) => {
+            const filter = button.getAttribute('data-p7t-filter');
+            let count = STRATEGIES.length;
+            if (filter === 'mine') count = audit.assigned;
+            else if (filter !== 'all') count = STRATEGIES.filter((strategy) => strategy.quadrant === filter).length;
+            const labels = {
+                all: 'Todas',
+                hard_profitable: '🏆 Difícil + Rentable',
+                easy_profitable: '🛡️ Base + Rentable',
+                hard_hype: '⚠️ Difícil + Hype',
+                easy_hype: '🚫 Trampas Retail',
+                mine: '⭐ Mi Stack'
+            };
+            button.textContent = `${labels[filter] || filter} (${count})`;
+            button.classList.toggle('is-active', filter === activeFilter);
+        });
+    }
+
+    function renderAll() {
+        renderKpis();
+        renderGrid();
+        renderStack();
+        updateFilters();
+    }
+
+    function showDetail(name) {
+        const strategy = BY_NAME.get(name);
+        if (!strategy) return;
+        if (currentDetail === name) return;
+        currentDetail = name;
+        const host = document.getElementById('p7t-detail');
+        if (!host) return;
+        const state = strategyState[name] || 'unassigned';
+        const meta = metaOf(strategy);
+        const next = CYCLE[state];
+        host.innerHTML = `<div class="p7t-detail-head">
+            <strong>${esc(strategy.name)}</strong>
+            <span class="p7t-detail-badges">
+                <span style="color:${meta.color};border-color:${meta.color}55;background:${meta.color}11;">${esc(meta.label)}</span>
+                <span>${esc(TYPE_LABEL[strategy.type] || strategy.type)}</span>
+                <span class="p7t-state-${state}">${esc(stateLabel(state))}</span>
+            </span>
+        </div>
+        <p>${esc(strategy.note)}</p>
+        <div class="p7t-detail-hint">Clic en el chip: ${esc(stateLabel(next))} · Hover / clic secundario / ℹ️ para esta ficha.</div>`;
+    }
+
+    function cycleStrategy(name) {
+        if (!BY_NAME.has(name)) return;
+        const current = strategyState[name] || 'unassigned';
+        const next = CYCLE[current];
+        if (next === 'unassigned') delete strategyState[name];
+        else strategyState[name] = next;
+        saveState();
+        const status = document.getElementById('p7t-status');
+        if (status) {
+            const color = next === 'core' ? '#10b981' : (next === 'filter' ? '#3b82f6' : (next === 'banned' ? '#ef4444' : '#9ca3af'));
+            status.textContent = `${name} → ${stateLabel(next)} · guardado en localStorage`;
+            status.style.color = color;
+        }
+        renderAll();
+        if (currentDetail === name) {
+            currentDetail = '';
+            showDetail(name);
+        }
+    }
+
+    function loadPreset() {
+        if (!window.confirm('¿Reemplazar tu stack actual por el Preset Swing 4H/1D? Las asignaciones actuales se borrarán.')) return;
+        strategyState = {};
+        PRESET_CORE.forEach((name) => {
+            if (BY_NAME.has(name)) strategyState[name] = 'core';
+        });
+        PRESET_FILTER.forEach((name) => {
+            if (BY_NAME.has(name)) strategyState[name] = 'filter';
+        });
+        PRESET_BANNED.forEach((name) => {
+            if (BY_NAME.has(name)) strategyState[name] = 'banned';
+        });
+        saveState();
+        currentDetail = '';
+        const status = document.getElementById('p7t-status');
+        if (status) {
+            status.textContent = '⚡ Preset Swing 4H/1D cargado · edita cualquier chip para ajustarlo.';
+            status.style.color = '#10b981';
+        }
+        renderAll();
+    }
+
+    function showStrategies() {
+        strategiesActive = true;
+        ['p7m-pane-1', 'p7m-pane-2', 'p7m-pane-3', 'p7j-pane', 'p7s-pane'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) el.style.display = 'none';
+        });
+        const pane = document.getElementById(PANE_ID);
+        if (pane) pane.style.display = 'block';
+        document.querySelectorAll('#p7m-tabbar .p7m-tab').forEach((button) => {
+            button.classList.toggle('is-active', button === tab);
+        });
+        renderAll();
+    }
+
+    function hideStrategies() {
+        strategiesActive = false;
+        const pane = document.getElementById(PANE_ID);
+        if (pane) pane.style.display = 'none';
+        const tab = document.getElementById(TAB_ID);
+        if (tab) tab.classList.remove('is-active');
+    }
+
+    // ------------------------------------------------------------------------
+    // Estilos
+    // ------------------------------------------------------------------------
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        .p7t-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
+        .p7t-title { font-size:16px; font-weight:800; color:#f59e0b; line-height:1.2; }
+        .p7t-sub { font-size:10px; color:#9ca3af; margin-top:2px; }
+        .p7t-persist { font-size:9px; color:#6b7280; text-align:right; line-height:1.55; }
+        .p7t-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:7px; margin-bottom:10px; }
+        .p7t-kpi { background:#111827; border:1px solid #1f2937; border-radius:8px; padding:8px 10px; }
+        .p7t-kpi span { display:block; font-size:8.5px; text-transform:uppercase; letter-spacing:.04em; color:#9ca3af; }
+        .p7t-kpi strong { display:block; font-size:20px; line-height:1.15; margin-top:2px; color:#fff; }
+        .p7t-kpi small { display:block; font-size:8.5px; color:#6b7280; margin-top:2px; line-height:1.35; }
+        #p7t-kpi-foundations { color:#3b82f6; }
+        #p7t-kpi-engine { color:#10b981; }
+        .p7t-controls { display:flex; gap:7px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
+        .p7t-search { flex:1 1 200px; min-width:170px; display:flex; align-items:center; gap:6px; background:#0b0e14; border:1px solid #374151; border-radius:6px; padding:0 8px; height:31px; }
+        .p7t-search input { flex:1; min-width:0; background:transparent; border:none; outline:none; color:#e5e7eb; font-size:10.5px; height:29px; }
+        .p7t-filters { display:flex; gap:4px; flex-wrap:wrap; }
+        .p7t-filter { background:#151924; color:#d1d5db; border:1px solid #374151; border-radius:99px; padding:4px 8px; font-size:9px; font-weight:700; cursor:pointer; }
+        .p7t-filter:hover { border-color:#f59e0b; color:#fcd34d; }
+        .p7t-filter.is-active { background:#f59e0b; color:#000; border-color:#f59e0b; }
+        .p7t-status { font-size:9px; color:#9ca3af; margin-bottom:8px; min-height:13px; line-height:1.4; }
+        .p7t-map { position:relative; background:#0b0e14; border:1px solid #1f2937; border-radius:10px; padding:20px 25px 22px; margin-bottom:8px; }
+        .p7t-axis { position:absolute; font-size:8px; letter-spacing:.08em; color:#6b7280; font-weight:800; text-transform:uppercase; }
+        .p7t-axis-top { top:5px; left:50%; transform:translateX(-50%); }
+        .p7t-axis-bottom { bottom:5px; left:50%; transform:translateX(-50%); }
+        .p7t-axis-left { left:4px; top:50%; transform:translateY(-50%) rotate(-90deg); transform-origin:center; }
+        .p7t-axis-right { right:4px; top:50%; transform:translateY(-50%) rotate(90deg); transform-origin:center; }
+        .p7t-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+        .p7t-quad { background:#111827; border:1px solid #1f2937; border-radius:8px; padding:8px; min-height:190px; min-width:0; }
+        .p7t-quad[data-quadrant="hard_profitable"] { border-color:rgba(16,185,129,.4); }
+        .p7t-quad[data-quadrant="easy_profitable"] { border-color:rgba(59,130,246,.4); }
+        .p7t-quad[data-quadrant="hard_hype"] { border-color:rgba(245,158,11,.4); }
+        .p7t-quad[data-quadrant="easy_hype"] { border-color:rgba(239,68,68,.35); }
+        .p7t-quad-head { display:flex; justify-content:space-between; align-items:flex-start; gap:6px; border-bottom:1px solid #1f2937; padding-bottom:5px; margin-bottom:6px; }
+        .p7t-quad-head strong { display:block; font-size:10px; }
+        .p7t-quad-head span { display:block; font-size:8.5px; color:#6b7280; }
+        .p7t-quad-count { color:#9ca3af !important; font-size:8px !important; font-weight:700; white-space:nowrap; background:#0b0e14; border:1px solid #374151; border-radius:99px; padding:1px 5px; }
+        .p7t-chips { display:flex; flex-wrap:wrap; gap:3px; align-content:flex-start; }
+        .p7t-chip-wrap { display:inline-flex; align-items:center; gap:1px; max-width:100%; }
+        .p7t-chip { display:inline-flex; align-items:center; gap:3px; max-width:100%; background:#0b0e14; color:#9ca3af; border:1px solid #374151; border-radius:99px; padding:2px 6px; font-size:8.6px; line-height:1.2; cursor:pointer; text-align:left; font-family:inherit; }
+        .p7t-chip:hover { filter:brightness(1.25); border-color:#f59e0b; }
+        .p7t-chip.is-core { color:#6ee7b7; border-color:rgba(16,185,129,.55); background:rgba(16,185,129,.1); }
+        .p7t-chip.is-filter { color:#93c5fd; border-color:rgba(59,130,246,.55); background:rgba(59,130,246,.1); }
+        .p7t-chip.is-banned { color:#fca5a5; border-color:rgba(239,68,68,.55); background:rgba(239,68,68,.1); }
+        .p7t-chip-mark { font-size:9px; font-weight:800; flex:0 0 auto; }
+        .p7t-chip-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:145px; }
+        .p7t-chip-mini .p7t-chip-name { max-width:125px; }
+        .p7t-info { background:transparent; border:none; color:#6b7280; font-size:9px; cursor:pointer; padding:0 1px; opacity:.35; line-height:1; }
+        .p7t-chip-wrap:hover .p7t-info, .p7t-info:focus { opacity:1; color:#fcd34d; }
+        .p7t-empty { font-size:9px; color:#6b7280; font-style:italic; }
+        .p7t-legend { display:flex; gap:8px; flex-wrap:wrap; font-size:8.5px; color:#9ca3af; margin:0 0 8px; }
+        .p7t-legend span { display:inline-flex; align-items:center; gap:3px; }
+        .p7t-detail { background:#111827; border:1px solid #1f2937; border-radius:8px; padding:8px 10px; margin-bottom:12px; min-height:52px; }
+        .p7t-detail-head { display:flex; justify-content:space-between; align-items:baseline; gap:8px; flex-wrap:wrap; }
+        .p7t-detail-head strong { font-size:11px; color:#fff; }
+        .p7t-detail-badges { display:flex; gap:4px; flex-wrap:wrap; }
+        .p7t-detail-badges span { font-size:8px; font-weight:700; border:1px solid #374151; border-radius:99px; padding:1px 5px; color:#9ca3af; }
+        .p7t-state-core { color:#6ee7b7 !important; border-color:rgba(16,185,129,.45) !important; }
+        .p7t-state-filter { color:#93c5fd !important; border-color:rgba(59,130,246,.45) !important; }
+        .p7t-state-banned { color:#fca5a5 !important; border-color:rgba(239,68,68,.45) !important; }
+        .p7t-detail p { margin:5px 0 0; font-size:9.5px; color:#cbd5e1; line-height:1.5; }
+        .p7t-detail-hint { font-size:8px; color:#6b7280; margin-top:4px; }
+        .p7t-detail-empty { font-size:9px; color:#6b7280; font-style:italic; }
+        .p7t-stack { background:#111827; border:1px solid #1f2937; border-radius:9px; padding:10px; }
+        .p7t-stack-head { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+        .p7t-stack-head strong { display:block; font-size:12px; color:#f59e0b; }
+        .p7t-stack-head span { display:block; font-size:9px; color:#6b7280; }
+        .p7t-preset { background:#10b981; color:#000; border:1px solid #10b981; border-radius:6px; padding:5px 9px; font-size:9.5px; font-weight:800; cursor:pointer; }
+        .p7t-preset:hover { filter:brightness(1.1); }
+        .p7t-levels { display:flex; flex-direction:column; gap:7px; }
+        .p7t-level { background:#0b0e14; border:1px solid #1f2937; border-radius:7px; padding:7px; }
+        .p7t-level[data-level="base"] { border-left:3px solid #3b82f6; }
+        .p7t-level[data-level="engine"] { border-left:3px solid #10b981; }
+        .p7t-level[data-level="confluence"] { border-left:3px solid #f59e0b; }
+        .p7t-level-head { display:flex; justify-content:space-between; align-items:baseline; gap:6px; flex-wrap:wrap; margin-bottom:5px; }
+        .p7t-level-head strong { font-size:9.5px; color:#e5e7eb; }
+        .p7t-level-head span { font-size:8px; color:#6b7280; }
+        .p7t-level-body { display:flex; flex-wrap:wrap; gap:3px; }
+        .p7t-level3 { display:grid; grid-template-columns:1fr 1fr; gap:7px; }
+        .p7t-level3 h5 { margin:0 0 4px; font-size:8.5px; color:#9ca3af; text-transform:uppercase; letter-spacing:.03em; }
+        .p7t-quote { margin:9px 0 0; text-align:center; font-size:9.5px; font-style:italic; color:#f59e0b; }
+        @media (max-width: 760px) {
+            .p7t-grid { grid-template-columns:1fr; }
+            .p7t-axis-left, .p7t-axis-right { display:none; }
+            .p7t-map { padding:22px 12px 24px; }
+            .p7t-chip-name { max-width:120px; }
+            .p7t-level3 { grid-template-columns:1fr; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    // ------------------------------------------------------------------------
+    // Pestaña y panel
+    // ------------------------------------------------------------------------
+    const tab = document.createElement('button');
+    tab.id = TAB_ID;
+    tab.type = 'button';
+    tab.className = 'p7m-tab';
+    tab.setAttribute('data-p7t-tab', 'strategies');
+    tab.innerHTML = '♟️ Estrategias';
+    tab.title = 'Mapa interactivo de 40 estrategias Edge vs. Hype';
+    const skillsTab = document.getElementById('p7s-tab');
+    if (skillsTab) skillsTab.insertAdjacentElement('afterend', tab);
+    else tabbar.appendChild(tab);
+
+    const pane = document.createElement('div');
+    pane.id = PANE_ID;
+    pane.style.display = 'none';
+    pane.innerHTML = `
+        <div class="p7t-head">
+            <div>
+                <div class="p7t-title">♟️ Mapa de 40 estrategias · Edge vs. Hype</div>
+                <div class="p7t-sub">Clic en cada chip para asignar estado · hover o ℹ️ para la ficha crítica</div>
+            </div>
+            <div class="p7t-persist">Persistencia local<br /><code style="color:#9ca3af;">${KEY}</code></div>
+        </div>
+
+        <div class="p7t-kpis">
+            <div class="p7t-kpi"><span>🛡️ Cimientos activos</span><strong id="p7t-kpi-foundations">0/4</strong><small>Risk · Journaling · DCA · VWAP en Core</small></div>
+            <div class="p7t-kpi"><span>♟️ Motor de ejecución</span><strong id="p7t-kpi-engine">0</strong><small id="p7t-kpi-engine-sub">Core activo en Difícil + Rentable</small></div>
+            <div class="p7t-kpi"><span>🚨 Semáforo de hype</span><strong id="p7t-kpi-hype">🟢 0% Riesgo</strong><small id="p7t-kpi-hype-sub">Sin estrategias de hype en Core</small></div>
+        </div>
+
+        <div class="p7t-controls">
+            <label class="p7t-search" for="p7t-search">
+                <span aria-hidden="true">🔎</span>
+                <input id="p7t-search" type="search" placeholder="Buscar estrategia…" autocomplete="off" spellcheck="false" />
+            </label>
+            <div class="p7t-filters" id="p7t-filters">
+                <button type="button" class="p7t-filter" data-p7t-filter="all">Todas (40)</button>
+                <button type="button" class="p7t-filter" data-p7t-filter="hard_profitable">🏆 Difícil + Rentable (0)</button>
+                <button type="button" class="p7t-filter" data-p7t-filter="easy_profitable">🛡️ Base + Rentable (0)</button>
+                <button type="button" class="p7t-filter" data-p7t-filter="hard_hype">⚠️ Difícil + Hype (0)</button>
+                <button type="button" class="p7t-filter" data-p7t-filter="easy_hype">🚫 Trampas Retail (0)</button>
+                <button type="button" class="p7t-filter" data-p7t-filter="mine">⭐ Mi Stack (0)</button>
+            </div>
+        </div>
+        <div id="p7t-status" class="p7t-status">Clic: Sin asignar → Core Activo → Solo Filtro → Prohibida. La nota crítica aparece bajo el mapa.</div>
+
+        <div class="p7t-legend">
+            <span>⚪ Sin asignar</span><span>🟢 Core Activo</span><span>🔵 Solo Filtro/Confluencia</span><span>🔴 Prohibida</span>
+        </div>
+
+        <div class="p7t-map">
+            <span class="p7t-axis p7t-axis-top">↑ DIFÍCIL DE DOMINAR</span>
+            <span class="p7t-axis p7t-axis-bottom">↓ FÁCIL DE EMPEZAR</span>
+            <span class="p7t-axis p7t-axis-left">← HYPE</span>
+            <span class="p7t-axis p7t-axis-right">RENTABLE →</span>
+            <div id="p7t-grid" class="p7t-grid"></div>
+        </div>
+
+        <div id="p7t-detail" class="p7t-detail">
+            <div class="p7t-detail-empty">Pasa el cursor por una estrategia, haz clic secundario o pulsa ℹ️ para ver su nota táctica.</div>
+        </div>
+
+        <div class="p7t-stack">
+            <div class="p7t-stack-head">
+                <div>
+                    <strong>♟️ Apilamiento Ganador (De Abajo Hacia Arriba)</strong>
+                    <span>Base → motor → confluencias · se actualiza con tus estados</span>
+                </div>
+                <button type="button" id="p7t-preset" class="p7t-preset">⚡ Cargar Preset Swing 4H/1D</button>
+            </div>
+            <div class="p7t-levels">
+                <div class="p7t-level" data-level="base">
+                    <div class="p7t-level-head"><strong>Nivel 1 · Base (Sobrevivir)</strong><span>Core en 🛡️ Base + Rentable</span></div>
+                    <div id="p7t-level-base" class="p7t-level-body"></div>
+                </div>
+                <div class="p7t-level" data-level="engine">
+                    <div class="p7t-level-head"><strong>Nivel 2 · Ejecución (Generar Edge)</strong><span>Core en 🏆 Difícil + Rentable</span></div>
+                    <div id="p7t-level-engine" class="p7t-level-body"></div>
+                </div>
+                <div class="p7t-level" data-level="confluence">
+                    <div class="p7t-level-head"><strong>Nivel 3 · Confluencias vs. Lista Negra</strong><span>Revisar antes de operar</span></div>
+                    <div class="p7t-level3">
+                        <div><h5>🔵 Confluencias permitidas</h5><div id="p7t-level-filters" class="p7t-level-body"></div></div>
+                        <div><h5>🔴 Prohibidas</h5><div id="p7t-level-banned" class="p7t-level-body"></div></div>
+                    </div>
+                </div>
+            </div>
+            <p class="p7t-quote">“Tu ventaja viene de la ejecución, no del nombre de la estrategia.”</p>
+        </div>
+    `;
+    const skillsPane = document.getElementById('p7s-pane');
+    if (skillsPane) skillsPane.insertAdjacentElement('afterend', pane);
+    else pane3.insertAdjacentElement('afterend', pane);
+
+    // ------------------------------------------------------------------------
+    // Eventos
+    // ------------------------------------------------------------------------
+    tab.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        showStrategies();
+    });
+
+    document.querySelectorAll('#p7m-tabbar .p7m-tab').forEach((button) => {
+        if (button === tab) return;
+        button.addEventListener('click', hideStrategies);
+    });
+
+    const grid = document.getElementById('p7t-grid');
+    if (grid) {
+        grid.addEventListener('click', (event) => {
+            const info = event.target.closest('[data-p7t-info]');
+            if (info) {
+                event.preventDefault();
+                event.stopPropagation();
+                showDetail(info.getAttribute('data-p7t-info'));
+                return;
+            }
+            const chipButton = event.target.closest('[data-p7t-cycle]');
+            if (chipButton) cycleStrategy(chipButton.getAttribute('data-p7t-cycle'));
+        });
+        grid.addEventListener('mouseover', (event) => {
+            const chipButton = event.target.closest('[data-p7t-cycle]');
+            if (chipButton) showDetail(chipButton.getAttribute('data-p7t-cycle'));
+        });
+        grid.addEventListener('contextmenu', (event) => {
+            const chipButton = event.target.closest('[data-p7t-cycle]');
+            if (!chipButton) return;
+            event.preventDefault();
+            showDetail(chipButton.getAttribute('data-p7t-cycle'));
+        });
+    }
+
+    const stack = document.querySelector('.p7t-stack');
+    if (stack) {
+        stack.addEventListener('click', (event) => {
+            const info = event.target.closest('[data-p7t-info]');
+            if (info) {
+                event.preventDefault();
+                event.stopPropagation();
+                showDetail(info.getAttribute('data-p7t-info'));
+                return;
+            }
+            const chipButton = event.target.closest('[data-p7t-cycle]');
+            if (chipButton) cycleStrategy(chipButton.getAttribute('data-p7t-cycle'));
+        });
+        stack.addEventListener('mouseover', (event) => {
+            const chipButton = event.target.closest('[data-p7t-cycle]');
+            if (chipButton) showDetail(chipButton.getAttribute('data-p7t-cycle'));
+        });
+        stack.addEventListener('contextmenu', (event) => {
+            const chipButton = event.target.closest('[data-p7t-cycle]');
+            if (!chipButton) return;
+            event.preventDefault();
+            showDetail(chipButton.getAttribute('data-p7t-cycle'));
+        });
+    }
+
+    const searchInput = document.getElementById('p7t-search');
+    if (searchInput) {
+        searchInput.addEventListener('input', () => {
+            search = searchInput.value.trim().toLowerCase();
+            renderGrid();
+        });
+    }
+
+    const filters = document.getElementById('p7t-filters');
+    if (filters) {
+        filters.addEventListener('click', (event) => {
+            const button = event.target.closest('[data-p7t-filter]');
+            if (!button) return;
+            activeFilter = button.getAttribute('data-p7t-filter') || 'all';
+            renderGrid();
+            updateFilters();
+        });
+    }
+
+    const preset = document.getElementById('p7t-preset');
+    if (preset) preset.addEventListener('click', loadPreset);
+
+    const modalObserver = new MutationObserver(() => {
+        if (modal.style.display !== 'block') return;
+        window.setTimeout(hideStrategies, 0);
+    });
+    modalObserver.observe(modal, { attributes: true, attributeFilter: ['style'] });
+
+    try {
+        if (!localStorage.getItem(KEY)) saveState();
+    } catch (error) {
+        // localStorage no disponible.
+    }
+    renderAll();
+
+    window.Panel7Strategies = Object.freeze({
+        open: () => {
+            if (typeof window.openPanel7GoldenRules === 'function') window.openPanel7GoldenRules();
+            window.setTimeout(showStrategies, 80);
+        },
+        storageKey: KEY,
+        total: STRATEGIES.length,
+        preset: loadPreset,
+        getState: () => ({ ...strategyState })
+    });
+})();
