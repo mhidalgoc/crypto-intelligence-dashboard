@@ -37372,3 +37372,729 @@ window.CryptoSecurityEngine = (function initCryptoSecurityEngine() {
 
     renderStatic();
 })();
+
+// ============================================================================
+// PANEL 07 · PESTAÑA ROTACIÓN & RIESGO
+// Rotación de capital + ciclos Q1-Q4 + asimetría de pérdidas/break-even.
+// No modifica las pestañas previas: añade pestaña, panel, estado y estilos.
+// ============================================================================
+(function initPanel7RotationTab() {
+    'use strict';
+
+    const TAB_ID = 'p7r-tab';
+    const PANE_ID = 'p7r-pane';
+    const STYLE_ID = 'panel7-rotation-style';
+    const MODAL_ID = 'panel7-golden-rules-modal';
+    const TABBAR_ID = 'p7m-tabbar';
+    const PANE3_ID = 'p7m-pane-3';
+    const CACHE_MS = 300000;
+
+    if (document.getElementById(TAB_ID) || document.getElementById(PANE_ID)) return;
+
+    const modal = document.getElementById(MODAL_ID);
+    const tabbar = document.getElementById(TABBAR_ID);
+    const pane3 = document.getElementById(PANE3_ID);
+    if (!modal || !tabbar || !pane3) return;
+
+    const STAGES = [
+        { n: 1, key: 'fiat', name: 'Fiat / USDT', sub: 'Refugio / liquidez', color: '#3b82f6', action: 'Priorizar liquidez y stablecoins. No forzar entradas: el mercado aún no da señal de rotación.' },
+        { n: 2, key: 'btc', name: 'Bitcoin', sub: 'Liderazgo BTC', color: '#f59e0b', action: 'Mantener BTC como núcleo. Las altcoins todavía no muestran fuerza relativa; paciencia y stops.' },
+        { n: 3, key: 'eth', name: 'Ethereum', sub: 'Inicio de rotación', color: '#8b5cf6', action: 'Vigilar ETH/BTC. Si la fuerza se confirma, empieza a rotar una parte desde BTC hacia ETH.' },
+        { n: 4, key: 'large', name: 'Large Caps', sub: 'SOL · BNB · XRP · SUI', color: '#10b981', action: 'Rotar parte del capital a large caps con fuerza relativa. Confirmar volumen y estructura 4H/1D.' },
+        { n: 5, key: 'mid', name: 'Mid Caps', sub: 'Expansión', color: '#f59e0b', action: 'Expandir hacia mid caps con stops y toma de parciales. No apalancar de más en la expansión.' },
+        { n: 6, key: 'low', name: 'Low Caps / Memecoins', sub: 'Euforia / tramo final', color: '#ef4444', action: 'Tramo final: asegurar ganancias, no perseguir verticales y preparar salida hacia stablecoins.' }
+    ];
+
+    const LOSSES = [10, 20, 30, 40, 50, 60, 70, 80, 90];
+    const MONTHS = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+    const FNG_ES = {
+        'Extreme Fear': 'Miedo extremo',
+        'Fear': 'Miedo',
+        'Neutral': 'Neutral',
+        'Greed': 'Codicia',
+        'Extreme Greed': 'Codicia extrema'
+    };
+
+    let rotationCache = { at: 0, data: null };
+    let rotationLoading = false;
+    let activeStage = null;
+    let selectedStage = null;
+    let lossPct = 25;
+    let hypeRaf = null;
+
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (char) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[char]));
+    }
+
+    function clamp(value, min, max) {
+        return Math.min(max, Math.max(min, value));
+    }
+
+    function setText(id, value) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = value;
+    }
+
+    function fmtPct(value, digits = 1) {
+        if (!Number.isFinite(value)) return '—';
+        return `${value >= 0 ? '+' : ''}${value.toFixed(digits)}%`;
+    }
+
+    function pctColor(value) {
+        if (!Number.isFinite(value)) return '#9ca3af';
+        return value >= 0 ? '#10b981' : '#ef4444';
+    }
+
+    function stageMeta(n) {
+        return STAGES.find((stage) => stage.n === n) || STAGES[0];
+    }
+
+    async function fetchJson(url, timeoutMs = 8000) {
+        const attempt = async (target) => {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const response = await fetch(target, { signal: controller.signal, cache: 'no-store', credentials: 'omit' });
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                return await response.json();
+            } finally {
+                window.clearTimeout(timer);
+            }
+        };
+        try {
+            return await attempt(url);
+        } catch (error) {
+            return attempt('https://api.allorigins.win/raw?url=' + encodeURIComponent(url));
+        }
+    }
+
+    function change14d(rows) {
+        if (!Array.isArray(rows) || rows.length < 2) return null;
+        const first = Number(rows[0][4]);
+        const last = Number(rows[rows.length - 1][4]);
+        if (!Number.isFinite(first) || !Number.isFinite(last) || first <= 0) return null;
+        return ((last / first) - 1) * 100;
+    }
+
+    function classifyStage(data) {
+        const { fng, btc14d, ethBtc14d, largeCaps14d } = data;
+        const has = (value) => Number.isFinite(value);
+        if (has(fng) && has(btc14d) && fng <= 25 && btc14d <= -6) return 1;
+        if (has(btc14d) && has(ethBtc14d) && has(largeCaps14d)
+            && btc14d > 0 && ethBtc14d <= 0 && largeCaps14d <= 0) return 2;
+        if (has(ethBtc14d) && has(largeCaps14d) && ethBtc14d > 2 && ethBtc14d >= largeCaps14d) return 3;
+        if (has(largeCaps14d) && has(fng) && largeCaps14d > 2 && fng < 72) return 4;
+        if (has(largeCaps14d) && has(fng) && largeCaps14d > 6 && fng >= 72 && fng < 82) return 5;
+        if (has(fng) && has(largeCaps14d) && fng >= 82 && largeCaps14d > 8) return 6;
+        return has(btc14d) && btc14d > 0 ? 2 : 1;
+    }
+
+    function renderAction(stageNumber) {
+        const action = document.getElementById('p7r-action');
+        if (!action) return;
+        const meta = stageMeta(stageNumber);
+        let link = '';
+        if (stageNumber === 6) {
+            link = '<button type="button" class="p7r-action-link" data-p7r-open="panel-playbook">Abrir Panel 06 ↗</button>';
+        } else if (stageNumber === 2 || stageNumber === 4) {
+            link = '<button type="button" class="p7r-action-link" data-p7r-open="panel-deep-dive">Abrir Panel 03 ↗</button>';
+        }
+        action.innerHTML = `<span><strong style="color:${meta.color};">${esc(meta.name)}:</strong> ${esc(meta.action)}</span>${link}`;
+        document.querySelectorAll('[data-p7r-stage]').forEach((box) => {
+            box.classList.toggle('is-selected', Number(box.getAttribute('data-p7r-stage')) === stageNumber);
+        });
+    }
+
+    function renderKpi(id, value, suffix = '%') {
+        const el = document.getElementById(id);
+        if (!el) return;
+        if (!Number.isFinite(value)) {
+            el.textContent = '—';
+            el.style.color = '#9ca3af';
+            return;
+        }
+        el.textContent = `${value >= 0 ? '+' : ''}${value.toFixed(1)}${suffix}`;
+        el.style.color = pctColor(value);
+    }
+
+    function applyRotation(data) {
+        renderKpi('p7r-kpi-btc', data.btc14d);
+        renderKpi('p7r-kpi-eth', data.ethBtc14d);
+        renderKpi('p7r-kpi-majors', data.largeCaps14d);
+        const fngEl = document.getElementById('p7r-kpi-fng');
+        if (fngEl) {
+            fngEl.textContent = Number.isFinite(data.fng) ? `${Math.round(data.fng)} · ${data.fngClass || ''}`.trim() : '—';
+            fngEl.style.color = !Number.isFinite(data.fng) ? '#9ca3af'
+                : (data.fng <= 25 ? '#6ee7b7' : (data.fng >= 75 ? '#fca5a5' : '#fcd34d'));
+        }
+        const domEl = document.getElementById('p7r-kpi-dom');
+        if (domEl) {
+            domEl.textContent = Number.isFinite(data.dominance) ? `${data.dominance.toFixed(1)}%` : 'N/D';
+            domEl.style.color = '#e5e7eb';
+        }
+
+        const stageNumber = classifyStage(data);
+        activeStage = stageNumber;
+        selectedStage = stageNumber;
+        const meta = stageMeta(stageNumber);
+        setText('p7r-active-stage', `${meta.n} · ${meta.name}`);
+        const activeEl = document.getElementById('p7r-active-stage');
+        if (activeEl) activeEl.style.color = meta.color;
+        setText('p7r-active-desc', meta.action);
+
+        document.querySelectorAll('[data-p7r-stage]').forEach((box) => {
+            box.classList.toggle('is-active', Number(box.getAttribute('data-p7r-stage')) === stageNumber);
+        });
+        renderAction(stageNumber);
+
+        const complete = [data.fng, data.btc14d, data.ethBtc14d, data.largeCaps14d].some(Number.isFinite);
+        setText('p7r-live-status', complete
+            ? `Actualizado ${new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}`
+            : 'Sin respuesta completa de las fuentes');
+    }
+
+    function setRotationLoading() {
+        ['p7r-kpi-btc', 'p7r-kpi-eth', 'p7r-kpi-majors', 'p7r-kpi-fng', 'p7r-kpi-dom'].forEach((id) => setText(id, '…'));
+        setText('p7r-live-status', 'Consultando F&G, pares y dominancia…');
+        setText('p7r-active-stage', 'Calculando…');
+        setText('p7r-active-desc', 'Leyendo fuerza relativa de BTC, ETH y large caps.');
+    }
+
+    async function loadRotation(force) {
+        if (rotationLoading) return;
+        if (!force && rotationCache.data && (Date.now() - rotationCache.at) < CACHE_MS) {
+            applyRotation(rotationCache.data);
+            return;
+        }
+        rotationLoading = true;
+        setRotationLoading();
+        const endpoints = {
+            fng: 'https://api.alternative.me/fng/?limit=1&format=json',
+            btc: 'https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=15',
+            ethBtc: 'https://api.binance.com/api/v3/klines?symbol=ETHBTC&interval=1d&limit=15',
+            solBtc: 'https://api.binance.com/api/v3/klines?symbol=SOLBTC&interval=1d&limit=15',
+            bnbBtc: 'https://api.binance.com/api/v3/klines?symbol=BNBBTC&interval=1d&limit=15',
+            xrpBtc: 'https://api.binance.com/api/v3/klines?symbol=XRPBTC&interval=1d&limit=15',
+            suiBtc: 'https://api.binance.com/api/v3/klines?symbol=SUIBTC&interval=1d&limit=15',
+            global: 'https://api.coinpaprika.com/v1/global',
+            globalAlt: 'https://api.coinlore.net/api/global/'
+        };
+        const keys = Object.keys(endpoints);
+        const results = await Promise.allSettled(keys.map((key) => fetchJson(endpoints[key], 9000)));
+        const byKey = {};
+        keys.forEach((key, index) => {
+            byKey[key] = results[index].status === 'fulfilled' ? results[index].value : null;
+        });
+
+        let fng = null;
+        let fngClass = '';
+        const fngItem = byKey.fng && Array.isArray(byKey.fng.data) ? byKey.fng.data[0] : null;
+        if (fngItem) {
+            const value = Number(fngItem.value);
+            if (Number.isFinite(value)) fng = value;
+            const classification = String(fngItem.value_classification || '');
+            fngClass = FNG_ES[classification] || classification;
+        }
+
+        const btc14d = change14d(byKey.btc);
+        const ethBtc14d = change14d(byKey.ethBtc);
+        const largeChanges = [change14d(byKey.solBtc), change14d(byKey.bnbBtc), change14d(byKey.xrpBtc), change14d(byKey.suiBtc)]
+            .filter(Number.isFinite);
+        const largeCaps14d = largeChanges.length
+            ? largeChanges.reduce((sum, value) => sum + value, 0) / largeChanges.length
+            : null;
+        const dominance = byKey.global && Number.isFinite(Number(byKey.global.bitcoin_dominance_percentage))
+            ? Number(byKey.global.bitcoin_dominance_percentage)
+            : (Array.isArray(byKey.globalAlt) && byKey.globalAlt[0] && Number.isFinite(Number(byKey.globalAlt[0].btc_d))
+                ? Number(byKey.globalAlt[0].btc_d)
+                : null);
+
+        const data = {
+            fng,
+            fngClass,
+            btc14d,
+            ethBtc14d,
+            largeCaps14d,
+            dominance: Number.isFinite(dominance) ? dominance : null,
+            at: Date.now()
+        };
+        rotationCache = { at: Date.now(), data };
+        rotationLoading = false;
+        applyRotation(data);
+    }
+
+    function drawHype() {
+        const wrap = document.getElementById('p7r-hype-wrap');
+        const canvas = document.getElementById('p7r-hype-canvas');
+        if (!wrap || !canvas) return;
+        const width = wrap.clientWidth;
+        if (width < 60) return;
+        const height = width < 620 ? 280 : 320;
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        canvas.width = Math.round(width * dpr);
+        canvas.height = Math.round(height * dpr);
+        canvas.style.width = '100%';
+        canvas.style.height = `${height}px`;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, width, height);
+        ctx.fillStyle = '#0b0e14';
+        ctx.fillRect(0, 0, width, height);
+
+        const now = new Date();
+        const startOfYear = new Date(now.getFullYear(), 0, 0);
+        const dayOfYear = Math.floor((now - startOfYear) / 86400000);
+        const fraction = clamp(dayOfYear / 365, 0, 1);
+        const month = now.getMonth();
+
+        const left = 36;
+        const right = width - 14;
+        const top = 38;
+        const bottom = height - 40;
+        const plotW = right - left;
+        const peakY = top + 18;
+        const troughY = bottom - 18;
+        const mid = (peakY + troughY) / 2;
+        const amp = (troughY - peakY) / 2;
+        const xOf = (t) => left + t * plotW;
+        const waveY = (t) => mid - amp * Math.cos(8 * Math.PI * t);
+
+        // Bandas horizontales
+        ctx.fillStyle = 'rgba(239,68,68,.16)';
+        ctx.fillRect(left, peakY - 13, plotW, 26);
+        ctx.fillStyle = 'rgba(16,185,129,.16)';
+        ctx.fillRect(left, troughY - 13, plotW, 26);
+        ctx.font = '8px sans-serif';
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#fca5a5';
+        ctx.fillText('Highest Hype · Euforia', right - 4, peakY - 20);
+        ctx.fillStyle = '#6ee7b7';
+        ctx.fillText('Lowest Hype · Acumulación', right - 4, troughY + 21);
+
+        // Líneas trimestrales
+        const quarterLabels = ['Ene · Q1', 'Abr · Q2', 'Jul · Q3', 'Oct · Q4', 'Ene'];
+        [0, 0.25, 0.5, 0.75, 1].forEach((t, index) => {
+            const x = xOf(t);
+            ctx.strokeStyle = 'rgba(55,65,81,.7)';
+            ctx.setLineDash([3, 4]);
+            ctx.beginPath();
+            ctx.moveTo(x, top);
+            ctx.lineTo(x, bottom);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = '#9ca3af';
+            ctx.font = '8px sans-serif';
+            ctx.textAlign = index === 0 ? 'left' : (index === 4 ? 'right' : 'center');
+            ctx.fillText(quarterLabels[index], x, top - 10);
+        });
+
+        // Etiquetas de los valles (mitad de trimestre)
+        ctx.fillStyle = '#6b7280';
+        ctx.font = '7.5px sans-serif';
+        ctx.textAlign = 'center';
+        [0.125, 0.375, 0.625, 0.875].forEach((t, index) => {
+            ctx.fillText(['Feb', 'May', 'Ago', 'Nov'][index], xOf(t), bottom + 12);
+        });
+
+        // Onda estacional
+        ctx.beginPath();
+        for (let i = 0; i <= 500; i += 1) {
+            const t = i / 500;
+            const x = xOf(t);
+            const y = waveY(t);
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = 'rgba(245,158,11,.18)';
+        ctx.lineWidth = 8;
+        ctx.stroke();
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+
+        // HOY
+        const xNow = xOf(fraction);
+        const yNow = waveY(fraction);
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = 'rgba(59,130,246,.9)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(xNow, top);
+        ctx.lineTo(xNow, bottom);
+        ctx.stroke();
+        ctx.restore();
+        ctx.beginPath();
+        ctx.arc(xNow, yNow, 6, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(59,130,246,.25)';
+        ctx.fill();
+        ctx.strokeStyle = '#3b82f6';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = '#bfdbfe';
+        ctx.font = 'bold 8px sans-serif';
+        ctx.textAlign = xNow > right - 70 ? 'right' : 'left';
+        ctx.fillText(`HOY · ${MONTHS[month]}`, xNow > right - 70 ? xNow - 8 : xNow + 8, yNow - 10);
+
+        // Fase
+        const quarterFraction = (fraction * 4) % 1;
+        let phase;
+        if (fraction >= 0.90 || fraction <= 0.02) phase = 'Transición hacia pico Q4/Q1';
+        else if (quarterFraction < 0.08 || quarterFraction > 0.92) phase = 'Zona de Pico / Toma de Parciales';
+        else if (Math.abs(quarterFraction - 0.5) < 0.10) phase = 'En Zona de Acumulación';
+        else if (quarterFraction < 0.5) phase = 'Acelerando hacia Pico';
+        else phase = 'Enfriando hacia Acumulación';
+        setText('p7r-hype-phase', phase);
+        setText('p7r-hype-date', `${MONTHS[month]} ${now.getDate()}`);
+    }
+
+    function scheduleHypeDraw() {
+        if (hypeRaf) return;
+        hypeRaf = window.requestAnimationFrame(() => {
+            hypeRaf = null;
+            drawHype();
+        });
+    }
+
+    function renderLossRows() {
+        const host = document.getElementById('p7r-loss-rows');
+        if (!host) return;
+        host.innerHTML = LOSSES.map((loss) => {
+            const gain = (loss / (100 - loss)) * 100;
+            const color = loss <= 20 ? '#10b981' : (loss <= 40 ? '#f59e0b' : (loss <= 60 ? '#f97316' : '#ef4444'));
+            return `<button type="button" class="p7r-loss-row" data-p7r-loss="${loss}">
+                <span>Pérdida ${loss}%</span>
+                <span class="p7r-loss-arrow">→</span>
+                <strong>+${gain.toFixed(1)}%</strong>
+                <i class="p7r-loss-bar"><b style="width:${loss}%;background:${color};"></b></i>
+            </button>`;
+        }).join('');
+    }
+
+    function setLoss(value) {
+        lossPct = clamp(Number(value) || 1, 1, 95);
+        const input = document.getElementById('p7r-loss-input');
+        const slider = document.getElementById('p7r-loss-slider');
+        if (input) input.value = String(Number(lossPct.toFixed(1)));
+        if (slider) slider.value = String(lossPct);
+        const loss = lossPct / 100;
+        const be = (loss / (1 - loss)) * 100;
+        const mult = 1 / (1 - loss);
+        const trades = Math.ceil(Math.log(1 / (1 - loss)) / Math.log(1.02));
+        setText('p7r-be', `+${be.toFixed(1)}%`);
+        setText('p7r-mult', `${mult.toFixed(2)}x`);
+        setText('p7r-trades', String(trades));
+        const beEl = document.getElementById('p7r-be');
+        if (beEl) beEl.style.color = lossPct < 20 ? '#6ee7b7' : (lossPct < 40 ? '#fcd34d' : '#fca5a5');
+        const warning = document.getElementById('p7r-stop-warning');
+        if (warning) warning.hidden = lossPct < 30;
+    }
+
+    function updateFromPrices() {
+        const entry = Number(document.getElementById('p7r-entry')?.value);
+        const current = Number(document.getElementById('p7r-current')?.value);
+        if (Number.isFinite(entry) && entry > 0 && Number.isFinite(current) && current >= 0) {
+            const drop = clamp(((entry - current) / entry) * 100, 1, 95);
+            setLoss(drop);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pestaña y panel
+    // ------------------------------------------------------------------------
+    const tab = document.createElement('button');
+    tab.id = TAB_ID;
+    tab.type = 'button';
+    tab.className = 'p7m-tab';
+    tab.setAttribute('data-p7r-tab', 'rotation');
+    tab.innerHTML = '🌊 Rotación & Riesgo';
+    tab.title = 'Rotación de capital, ciclos Q1–Q4 y asimetría de pérdidas';
+    const bennerTab = document.getElementById('p7b-tab');
+    if (bennerTab) bennerTab.insertAdjacentElement('afterend', tab);
+    else tabbar.appendChild(tab);
+
+    const pane = document.createElement('div');
+    pane.id = PANE_ID;
+    pane.style.display = 'none';
+    pane.innerHTML = `
+        <div class="p7r-head">
+            <div>
+                <div class="p7r-title">🌊 Rotación &amp; Riesgo</div>
+                <div class="p7r-sub">Cascada de capital, ciclos trimestrales de hype y asimetría de pérdidas</div>
+            </div>
+            <div class="p7r-persist">Datos públicos<br /><span id="p7r-live-status">Sin consultar</span></div>
+        </div>
+
+        <div class="p7r-top">
+            <section class="p7r-module p7r-rotation">
+                <div class="p7r-module-head"><strong>🌊 Cascada de rotación de capital</strong><span>Smart money flow · Etapa 1 → 6</span></div>
+                <div class="p7r-flow-grid">
+                    <div class="p7r-cascade" id="p7r-cascade">
+                        <svg class="p7r-flow-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                            <path d="M19,24 C4,18 4,10 19,6" fill="none" stroke="#3b82f6" stroke-width="0.5" stroke-dasharray="2 2" vector-effect="non-scaling-stroke" />
+                            <path d="M81,93 C98,70 98,20 81,6" fill="none" stroke="#f59e0b" stroke-width="0.5" stroke-dasharray="2 2" vector-effect="non-scaling-stroke" />
+                            <path d="M16,7 L19,4 L22,7" fill="none" stroke="#3b82f6" stroke-width="0.6" vector-effect="non-scaling-stroke" />
+                            <path d="M78,7 L81,4 L84,7" fill="none" stroke="#f59e0b" stroke-width="0.6" vector-effect="non-scaling-stroke" />
+                        </svg>
+                        <div class="p7r-stage" data-p7r-stage="1"><span class="p7r-stage-num">1</span><div><strong>Fiat / USDT</strong><span>Refugio / liquidez</span></div></div>
+                        <div class="p7r-flow-arrow">▼</div>
+                        <div class="p7r-stage" data-p7r-stage="2"><span class="p7r-stage-num">2</span><div><strong>Bitcoin</strong><span>Liderazgo BTC</span></div></div>
+                        <div class="p7r-flow-arrow">▼</div>
+                        <div class="p7r-stage" data-p7r-stage="3"><span class="p7r-stage-num">3</span><div><strong>Ethereum</strong><span>Inicio de rotación</span></div></div>
+                        <div class="p7r-flow-arrow">▼</div>
+                        <div class="p7r-stage" data-p7r-stage="4"><span class="p7r-stage-num">4</span><div><strong>Large Caps</strong><span>SOL · BNB · XRP · SUI</span></div></div>
+                        <div class="p7r-flow-arrow">▼</div>
+                        <div class="p7r-stage" data-p7r-stage="5"><span class="p7r-stage-num">5</span><div><strong>Mid Caps</strong><span>Expansión</span></div></div>
+                        <div class="p7r-flow-arrow">▼</div>
+                        <div class="p7r-stage" data-p7r-stage="6"><span class="p7r-stage-num">6</span><div><strong>Low Caps / Memecoins</strong><span>Euforia / tramo final</span></div></div>
+                    </div>
+                    <aside class="p7r-live-panel">
+                        <span class="p7r-live-label">Etapa activa hoy</span>
+                        <strong id="p7r-active-stage">Calculando…</strong>
+                        <p id="p7r-active-desc">Leyendo fuerza relativa y sentimiento.</p>
+                        <div class="p7r-kpi-grid">
+                            <div><span>BTC 14d</span><b id="p7r-kpi-btc">…</b></div>
+                            <div><span>ETH/BTC 14d</span><b id="p7r-kpi-eth">…</b></div>
+                            <div><span>Majors/BTC 14d</span><b id="p7r-kpi-majors">…</b></div>
+                            <div><span>Fear &amp; Greed</span><b id="p7r-kpi-fng">…</b></div>
+                            <div><span>Dominancia BTC</span><b id="p7r-kpi-dom">…</b></div>
+                        </div>
+                        <button type="button" id="p7r-refresh" class="p7r-refresh">🔄 Actualizar flujo</button>
+                    </aside>
+                </div>
+                <div id="p7r-action" class="p7r-action"><span>Selecciona una etapa para ver la acción operativa.</span></div>
+            </section>
+
+            <section class="p7r-module p7r-hype-card">
+                <div class="p7r-module-head"><strong>🌊 Ciclos trimestrales de hype</strong><span>Q1–Q4 · modelo estacional</span></div>
+                <div class="p7r-hype-wrap" id="p7r-hype-wrap">
+                    <canvas id="p7r-hype-canvas" aria-label="Ciclos trimestrales de hype en altcoins"></canvas>
+                </div>
+                <div class="p7r-hype-legend">
+                    <span id="p7r-hype-phase">—</span>
+                    <span>HOY · <b id="p7r-hype-date">—</b></span>
+                </div>
+                <p class="p7r-reality">Modelo estacional idealizado (referencia Rekt Capital). Validar siempre con dominancia de BTC, volumen real y estructura 4H/1D antes de operar.</p>
+            </section>
+        </div>
+
+        <div class="p7r-bottom">
+            <section class="p7r-module p7r-loss-card">
+                <div class="p7r-module-head"><strong>📉 Asimetría de pérdidas</strong><span>Clic para cargar en la calculadora</span></div>
+                <div id="p7r-loss-rows" class="p7r-loss-rows"></div>
+            </section>
+
+            <section class="p7r-module p7r-calc-card">
+                <div class="p7r-module-head"><strong>🧮 Break-even &amp; Stop Loss</strong><span>Disciplina matemática</span></div>
+                <div class="p7r-calc-top">
+                    <label>% de caída <input id="p7r-loss-input" type="number" min="1" max="95" step="0.1" value="25" /></label>
+                    <input id="p7r-loss-slider" type="range" min="1" max="95" step="0.1" value="25" />
+                </div>
+                <div class="p7r-price-grid">
+                    <label>Entrada ($)<input id="p7r-entry" type="number" step="any" placeholder="100" /></label>
+                    <label>Actual ($)<input id="p7r-current" type="number" step="any" placeholder="75" /></label>
+                </div>
+                <div class="p7r-results">
+                    <div><span>Break-even</span><strong id="p7r-be">—</strong></div>
+                    <div><span>Multiplicador</span><strong id="p7r-mult">—</strong></div>
+                    <div><span>Trades +2%</span><strong id="p7r-trades">—</strong></div>
+                </div>
+                <div id="p7r-stop-warning" class="p7r-stop-warning" hidden>⚠️ Zona de daño matemático severo: respetar el Stop Loss protege el capital y la psicología.</div>
+                <div class="p7r-calc-note">Regla 1% riesgo · R:R 1:2 · +2% neto por trade ganador. Cálculo: log(1/(1−pérdida)) / log(1.02).</div>
+            </section>
+        </div>
+        <div class="p7r-foot">La rotación es contexto, no una predicción. Confirma siempre con estructura 4H/1D, volumen y gestión de riesgo.</div>
+    `;
+    const bennerPane = document.getElementById('p7b-pane');
+    if (bennerPane) bennerPane.insertAdjacentElement('afterend', pane);
+    else pane3.insertAdjacentElement('afterend', pane);
+
+    // ------------------------------------------------------------------------
+    // Estilos
+    // ------------------------------------------------------------------------
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        #p7m-tabbar { display:flex; flex-wrap:wrap; gap:6px; }
+        .p7r-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
+        .p7r-title { font-size:16px; font-weight:800; color:#f59e0b; line-height:1.2; }
+        .p7r-sub { font-size:10px; color:#9ca3af; margin-top:2px; }
+        .p7r-persist { font-size:9px; color:#6b7280; text-align:right; line-height:1.55; }
+        .p7r-top { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr); gap:8px; align-items:start; margin-bottom:8px; }
+        .p7r-module { background:#111827; border:1px solid #1f2937; border-radius:9px; padding:9px 10px; min-width:0; }
+        .p7r-module-head { display:flex; justify-content:space-between; align-items:baseline; gap:8px; flex-wrap:wrap; margin-bottom:7px; }
+        .p7r-module-head strong { font-size:11px; color:#f59e0b; }
+        .p7r-module-head span { font-size:8px; color:#6b7280; }
+        .p7r-flow-grid { display:grid; grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr); gap:7px; align-items:start; }
+        .p7r-cascade { position:relative; display:flex; flex-direction:column; padding:2px 0; min-width:0; }
+        .p7r-flow-svg { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:0; overflow:visible; }
+        .p7r-stage { position:relative; z-index:2; width:62%; margin:0 auto; display:flex; align-items:center; gap:6px; box-sizing:border-box; min-height:46px; background:#151924; border:1px solid #374151; border-radius:7px; padding:5px 7px; cursor:pointer; transition:border-color .15s ease, box-shadow .15s ease; }
+        .p7r-stage:hover { border-color:#3b82f6; }
+        .p7r-stage.is-active { border-color:#22d3ee; box-shadow:0 0 0 1px #22d3ee, 0 0 14px rgba(34,211,238,.28); animation:p7rPulse 2.1s ease-in-out infinite; }
+        .p7r-stage.is-active strong { color:#a5f3fc; }
+        .p7r-stage.is-selected:not(.is-active) { border-color:#f59e0b; }
+        @keyframes p7rPulse { 0%,100% { box-shadow:0 0 0 1px #22d3ee, 0 0 10px rgba(34,211,238,.22); } 50% { box-shadow:0 0 0 1px #22d3ee, 0 0 24px rgba(34,211,238,.45); } }
+        .p7r-stage-num { width:18px; height:18px; flex:0 0 auto; border-radius:50%; background:#0b0e14; border:1px solid #374151; color:#9ca3af; font-size:8px; font-weight:800; display:flex; align-items:center; justify-content:center; }
+        .p7r-stage strong { display:block; font-size:9.2px; color:#e5e7eb; line-height:1.15; }
+        .p7r-stage span:not(.p7r-stage-num) { display:block; font-size:7.2px; color:#6b7280; line-height:1.15; margin-top:1px; }
+        .p7r-flow-arrow { position:relative; z-index:2; height:14px; line-height:14px; text-align:center; color:#f59e0b; font-size:8px; }
+        .p7r-live-panel { background:#0b0e14; border:1px solid #1f2937; border-radius:7px; padding:8px; min-width:0; }
+        .p7r-live-label { display:block; font-size:7.5px; text-transform:uppercase; letter-spacing:.05em; color:#9ca3af; }
+        #p7r-active-stage { display:block; font-size:13px; font-weight:800; color:#22d3ee; margin-top:2px; line-height:1.2; }
+        #p7r-active-desc { margin:4px 0 6px; font-size:8.3px; color:#cbd5e1; line-height:1.4; min-height:31px; }
+        .p7r-kpi-grid { display:grid; grid-template-columns:1fr 1fr; gap:4px; }
+        .p7r-kpi-grid > div { background:#111827; border:1px solid #1f2937; border-radius:4px; padding:4px 5px; min-width:0; }
+        .p7r-kpi-grid span { display:block; font-size:7px; color:#9ca3af; }
+        .p7r-kpi-grid b { display:block; font-size:9.5px; color:#e5e7eb; margin-top:1px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .p7r-refresh { width:100%; margin-top:6px; background:#151924; border:1px solid #374151; color:#d1d5db; border-radius:5px; padding:4px; font-size:8.5px; font-weight:700; cursor:pointer; }
+        .p7r-refresh:hover { border-color:#3b82f6; color:#93c5fd; }
+        .p7r-action { display:flex; align-items:center; gap:7px; flex-wrap:wrap; background:#0b0e14; border:1px solid #1f2937; border-left:3px solid #3b82f6; border-radius:6px; padding:6px 8px; margin-top:7px; font-size:8.5px; color:#cbd5e1; line-height:1.4; }
+        .p7r-action-link { background:#151924; border:1px solid #374151; color:#93c5fd; border-radius:5px; padding:3px 7px; font-size:8px; font-weight:700; cursor:pointer; white-space:nowrap; }
+        .p7r-action-link:hover { border-color:#3b82f6; }
+        .p7r-hype-wrap { width:100%; background:#0b0e14; border:1px solid #1f2937; border-radius:7px; overflow:hidden; }
+        .p7r-hype-wrap canvas { display:block; width:100%; border-radius:7px; }
+        .p7r-hype-legend { display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; font-size:8.5px; color:#9ca3af; margin-top:5px; }
+        #p7r-hype-phase { color:#f59e0b; font-weight:700; }
+        #p7r-hype-date { color:#93c5fd; }
+        .p7r-reality { margin:6px 0 0; font-size:8px; color:#6b7280; line-height:1.45; }
+        .p7r-bottom { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+        .p7r-loss-rows { display:flex; flex-direction:column; gap:3px; }
+        .p7r-loss-row { display:grid; grid-template-columns:1fr 12px 1fr; align-items:center; gap:5px; background:#0b0e14; border:1px solid #1f2937; border-radius:4px; padding:4px 6px; cursor:pointer; color:#cbd5e1; font-size:8.5px; text-align:left; font-family:inherit; }
+        .p7r-loss-row:hover { border-color:#60a5fa; background:#111827; }
+        .p7r-loss-row strong { text-align:right; color:#fca5a5; }
+        .p7r-loss-arrow { color:#6b7280; text-align:center; }
+        .p7r-loss-bar { grid-column:1/-1; display:block; height:3px; border-radius:99px; background:#1f2937; overflow:hidden; }
+        .p7r-loss-bar b { display:block; height:100%; border-radius:99px; }
+        .p7r-calc-top { display:grid; grid-template-columns:110px 1fr; gap:6px; align-items:center; }
+        .p7r-calc-top label { font-size:8.5px; color:#9ca3af; }
+        .p7r-calc-top input[type=number], .p7r-price-grid input { width:100%; box-sizing:border-box; background:#0b0e14; border:1px solid #374151; color:#fff; border-radius:5px; padding:5px 6px; font-size:10px; margin-top:3px; }
+        .p7r-calc-top input[type=range] { width:100%; accent-color:#f59e0b; }
+        .p7r-price-grid { display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:5px; }
+        .p7r-price-grid label { font-size:8.5px; color:#9ca3af; }
+        .p7r-results { display:grid; grid-template-columns:1fr 1fr 1fr; gap:5px; margin-top:7px; }
+        .p7r-results > div { background:#0b0e14; border:1px solid #1f2937; border-radius:5px; padding:6px; min-width:0; }
+        .p7r-results span { display:block; font-size:7.2px; color:#9ca3af; text-transform:uppercase; letter-spacing:.03em; }
+        .p7r-results strong { display:block; font-size:15px; color:#e5e7eb; margin-top:2px; line-height:1.1; }
+        .p7r-stop-warning { margin-top:7px; background:rgba(239,68,68,.12); border:1px solid #ef4444; border-radius:5px; padding:6px; font-size:8.2px; color:#fca5a5; line-height:1.4; }
+        .p7r-calc-note { margin-top:6px; font-size:7.5px; color:#6b7280; line-height:1.4; }
+        .p7r-foot { margin-top:8px; font-size:8px; color:#6b7280; line-height:1.4; }
+        @media (max-width: 1050px) { .p7r-top { grid-template-columns:1fr; } }
+        @media (max-width: 760px) {
+            .p7r-flow-grid { grid-template-columns:1fr; }
+            .p7r-cascade { max-width:420px; margin:0 auto; width:100%; }
+            .p7r-bottom { grid-template-columns:1fr; }
+            .p7r-results { grid-template-columns:1fr 1fr; }
+        }
+        @media (max-width: 480px) {
+            .p7r-calc-top { grid-template-columns:1fr; }
+            .p7r-price-grid { grid-template-columns:1fr; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    // ------------------------------------------------------------------------
+    // Eventos y arranque
+    // ------------------------------------------------------------------------
+    const showRotation = () => {
+        ['p7m-pane-1', 'p7m-pane-2', 'p7m-pane-3', 'p7j-pane', 'p7s-pane', 'p7t-pane', 'p7b-pane'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) el.style.display = 'none';
+        });
+        pane.style.display = 'block';
+        document.querySelectorAll('#p7m-tabbar .p7m-tab').forEach((button) => {
+            button.classList.toggle('is-active', button === tab);
+        });
+        loadRotation(false);
+        window.setTimeout(() => {
+            scheduleHypeDraw();
+            drawHype();
+        }, 80);
+    };
+
+    const hideRotation = () => {
+        pane.style.display = 'none';
+        tab.classList.remove('is-active');
+    };
+
+    tab.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        showRotation();
+    });
+
+    document.querySelectorAll('#p7m-tabbar .p7m-tab').forEach((button) => {
+        if (button === tab) return;
+        button.addEventListener('click', hideRotation);
+    });
+
+    const cascade = document.getElementById('p7r-cascade');
+    if (cascade) {
+        cascade.addEventListener('click', (event) => {
+            const box = event.target.closest('[data-p7r-stage]');
+            if (!box) return;
+            const stage = Number(box.getAttribute('data-p7r-stage'));
+            if (!Number.isFinite(stage)) return;
+            selectedStage = stage;
+            renderAction(stage);
+        });
+    }
+
+    const actionHost = document.getElementById('p7r-action');
+    if (actionHost) {
+        actionHost.addEventListener('click', (event) => {
+            const button = event.target.closest('[data-p7r-open]');
+            if (!button) return;
+            const target = button.getAttribute('data-p7r-open');
+            if (window.Panel7Modal && typeof window.Panel7Modal.close === 'function') {
+                window.Panel7Modal.close();
+            }
+            window.setTimeout(() => { window.location.hash = target; }, 60);
+        });
+    }
+
+    const refresh = document.getElementById('p7r-refresh');
+    if (refresh) refresh.addEventListener('click', () => loadRotation(true));
+
+    const lossInput = document.getElementById('p7r-loss-input');
+    const lossSlider = document.getElementById('p7r-loss-slider');
+    if (lossInput) lossInput.addEventListener('input', () => setLoss(lossInput.value));
+    if (lossSlider) lossSlider.addEventListener('input', () => setLoss(lossSlider.value));
+    const entryInput = document.getElementById('p7r-entry');
+    const currentInput = document.getElementById('p7r-current');
+    if (entryInput) entryInput.addEventListener('input', updateFromPrices);
+    if (currentInput) currentInput.addEventListener('input', updateFromPrices);
+
+    const lossRows = document.getElementById('p7r-loss-rows');
+    if (lossRows) {
+        lossRows.addEventListener('click', (event) => {
+            const row = event.target.closest('[data-p7r-loss]');
+            if (!row) return;
+            const loss = Number(row.getAttribute('data-p7r-loss'));
+            if (!Number.isFinite(loss)) return;
+            if (entryInput) entryInput.value = '';
+            if (currentInput) currentInput.value = '';
+            setLoss(loss);
+        });
+    }
+
+    const hypeWrap = document.getElementById('p7r-hype-wrap');
+    if (hypeWrap && typeof ResizeObserver === 'function') {
+        const observer = new ResizeObserver(scheduleHypeDraw);
+        observer.observe(hypeWrap);
+    }
+    window.addEventListener('resize', scheduleHypeDraw);
+
+    const modalObserver = new MutationObserver(() => {
+        if (modal.style.display !== 'block') return;
+        window.setTimeout(hideRotation, 0);
+    });
+    modalObserver.observe(modal, { attributes: true, attributeFilter: ['style'] });
+
+    renderLossRows();
+    setLoss(25);
+    renderAction(1);
+})();
