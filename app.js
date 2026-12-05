@@ -16480,11 +16480,64 @@
             </div>`;
         }).join('');
 
-        const invalidation = `<div style="grid-column:1/-1;background:#3b0d0d;border:1px solid #ef4444;border-radius:8px;padding:12px;color:#fca5a5;font-size:12px;">
-            ⛔ <strong>Invalidación:</strong> un cierre sólido por debajo del <strong>78.6% (${(high - range * 0.786).toLocaleString('en-US', { maximumFractionDigits: 6 })})</strong> invalida la tesis alcista y activa el plan de salida.
+        const dcaLevels = FIB_LEVELS.filter((lvl) => lvl.dca > 0);
+        const firstLevel = dcaLevels[0] || null;
+        const lastLevel = dcaLevels[dcaLevels.length - 1] || null;
+        const firstPrice = firstLevel ? high - range * firstLevel.ratio : null;
+        const lastPrice = lastLevel ? high - range * lastLevel.ratio : null;
+        const totalWeight = dcaLevels.reduce((sum, lvl) => sum + lvl.dca, 0);
+        const avgEntry = totalWeight > 0
+            ? dcaLevels.reduce((sum, lvl) => sum + (high - range * lvl.ratio) * lvl.dca, 0) / totalWeight
+            : null;
+        const lossPct = avgEntry && low < avgEntry ? ((low - avgEntry) / avgEntry) * 100 : null;
+        const lossUsd = cap && lossPct != null ? cap * (lossPct / 100) : null;
+        const lossUsdText = lossUsd != null
+            ? `${lossUsd < 0 ? '-' : '+'}$${Math.abs(lossUsd).toLocaleString('en-US', { maximumFractionDigits: 2 })}`
+            : '';
+        const lastRatio = lastLevel ? Math.round(lastLevel.ratio * 1000) / 10 : 78.6;
+        const firstRatio = firstLevel ? Math.round(firstLevel.ratio * 1000) / 10 : 61.8;
+        const priceText = (value) => (value != null ? fmtCoinPrice(value) : '—');
+
+        const exitPlan = `<div style="grid-column:1/-1;background:#1a0d0d;border:1px solid #ef4444;border-radius:9px;padding:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+                <div style="min-width:230px;flex:1;">
+                    <div style="color:#ef4444;font-weight:bold;font-size:13px;">⛔ Plan de salida · invalidación del último DCA</div>
+                    <div style="color:#fca5a5;font-size:11px;line-height:1.55;margin-top:4px;">Se activa con un <strong>cierre 4H/1D por debajo de ${lastRatio}% (${priceText(lastPrice)})</strong>. Una mecha no confirma; el cierre sí.</div>
+                </div>
+                <div style="display:flex;gap:14px;flex-wrap:wrap;">
+                    <div><div style="font-size:9px;color:#9ca3af;text-transform:uppercase;">Primer DCA · ${firstRatio}%</div><strong style="color:#fca5a5;">${priceText(firstPrice)}</strong></div>
+                    <div><div style="font-size:9px;color:#9ca3af;text-transform:uppercase;">Último DCA · ${lastRatio}%</div><strong style="color:#fca5a5;">${priceText(lastPrice)}</strong></div>
+                    <div><div style="font-size:9px;color:#9ca3af;text-transform:uppercase;">Precio medio DCA</div><strong style="color:#fca5a5;">${priceText(avgEntry)}</strong></div>
+                    <div><div style="font-size:9px;color:#9ca3af;text-transform:uppercase;">Low del impulso</div><strong style="color:#fca5a5;">${priceText(low)}</strong></div>
+                </div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:6px;margin-top:9px;">
+                <div style="background:#0b0e14;border:1px solid #7f1d1d;border-radius:6px;padding:7px;">
+                    <div style="font-size:8.5px;color:#9ca3af;text-transform:uppercase;">Quiebre táctico</div>
+                    <div style="font-size:10px;color:#fca5a5;font-weight:bold;margin-top:2px;">Cierre &lt; ${lastRatio}%</div>
+                    <div style="font-size:8.5px;color:#9ca3af;margin-top:2px;">Reduce 50% y cancela el DCA pendiente.</div>
+                </div>
+                <div style="background:#0b0e14;border:1px solid #7f1d1d;border-radius:6px;padding:7px;">
+                    <div style="font-size:8.5px;color:#9ca3af;text-transform:uppercase;">Invalidación estructural</div>
+                    <div style="font-size:10px;color:#fca5a5;font-weight:bold;margin-top:2px;">Cierre &lt; Low ${priceText(low)}</div>
+                    <div style="font-size:8.5px;color:#9ca3af;margin-top:2px;">Salida 100%: la tesis alcista queda invalidada. Stop técnico 1–2% por debajo para evitar barridos.</div>
+                </div>
+                <div style="background:#0b0e14;border:1px solid #7f1d1d;border-radius:6px;padding:7px;">
+                    <div style="font-size:8.5px;color:#9ca3af;text-transform:uppercase;">Pérdida estimada al Low</div>
+                    <div style="font-size:10px;color:#fca5a5;font-weight:bold;margin-top:2px;">${lossPct != null ? `${lossPct.toFixed(2)}%` : '—'}${lossUsdText ? ` · ${lossUsdText}` : ''}</div>
+                    <div style="font-size:8.5px;color:#9ca3af;margin-top:2px;">${cap ? 'Peor caso: salida 100% al Low desde el precio medio DCA.' : 'Define capital para estimar USD.'}</div>
+                </div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:6px;margin-top:9px;font-size:10px;color:#fca5a5;line-height:1.5;">
+                <div><strong style="color:#ef4444;">1.</strong> Cancela las órdenes DCA pendientes y no promedies a la baja.</div>
+                <div><strong style="color:#ef4444;">2.</strong> Cierre confirmado bajo ${lastRatio}%: reduce 50% y deja el resto con stop técnico 1–2% bajo el Low del impulso.</div>
+                <div><strong style="color:#ef4444;">3.</strong> Si el cierre 4H/1D pierde el Low del impulso: salida 100%, sin excepciones ni “esperar el rebote”.</div>
+                <div><strong style="color:#ef4444;">4.</strong> Reentrada solo con reconquista de ${lastRatio}% + volumen y un nuevo impulso confirmado.</div>
+            </div>
+            <div style="margin-top:8px;font-size:10px;color:#fca5a5;border-top:1px solid #7f1d1d;padding-top:6px;">🛡️ Regla de oro: el último DCA no se defiende promediando; se invalida y se sale con el plan.</div>
         </div>`;
 
-        out.innerHTML = cards + invalidation;
+        out.innerHTML = cards + exitPlan;
     }
 
     ['p6-fib-low', 'p6-fib-high', 'p6-fib-capital'].forEach((id) => {
