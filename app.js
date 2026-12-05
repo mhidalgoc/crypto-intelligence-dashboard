@@ -20427,7 +20427,10 @@
                 <h3 id="p7m-title" style="margin:0;color:#f59e0b;font-size:17px;">🧠 Panel 7 · Recordatorios, Marco Macro/Fundamental y Reglas de Oro</h3>
                 <span style="font-size:11px;color:#9ca3af;">Disciplina, contexto macro y fundamentos antes de ejecutar.</span>
             </div>
-            <button id="p7m-close" type="button" style="background:#1f2937;color:#9ca3af;border:none;padding:7px 12px;border-radius:6px;cursor:pointer;font-weight:bold;">✕ Cerrar</button>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <button id="p7cyc-badge" type="button" title="Abrir el Bitcoin Cycle Clock" style="background:#111827;border:1px solid #374151;border-radius:99px;padding:6px 10px;font-size:10px;font-weight:700;color:#9ca3af;cursor:pointer;">🕰️ Ciclo BTC: calculando…</button>
+                <button id="p7m-close" type="button" style="background:#1f2937;color:#9ca3af;border:none;padding:7px 12px;border-radius:6px;cursor:pointer;font-weight:bold;">✕ Cerrar</button>
+            </div>
         </div>
 
         <div id="p7m-tabbar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
@@ -20589,6 +20592,32 @@
                     <button id="p7r-reload" type="button" class="p7m-mini-btn">🔄 Recargar</button>
                     <a class="p7m-link" href="https://www.blockchaincenter.net/es/bitcoin-rainbow-chart/" target="_blank" rel="noopener noreferrer">Abrir en pestaña nueva ↗</a>
                 </div>
+            </div>
+            <div id="p7cyc-card" class="p7cyc-card">
+                <div class="p7cyc-head">
+                    <div class="p7cyc-main">
+                        <div class="p7cyc-eyebrow">🕰️ Bitcoin Cycle Clock</div>
+                        <div id="p7cyc-phase" class="p7cyc-phase">⏳ Calculando fase…</div>
+                        <div id="p7cyc-sub" class="p7cyc-sub">Leyendo altura de bloque y precio de BTC…</div>
+                    </div>
+                    <div class="p7cyc-count">
+                        <span>Próximo halving</span>
+                        <strong id="p7cyc-days">—</strong>
+                        <small id="p7cyc-next-date">estimado</small>
+                        <button id="p7cyc-refresh" type="button" title="Actualizar ciclo">🔄</button>
+                    </div>
+                </div>
+                <div class="p7cyc-progress"><i id="p7cyc-bar"></i></div>
+                <div id="p7cyc-timeline" class="p7cyc-timeline"></div>
+                <div class="p7cyc-meta">
+                    <div><span>Día del ciclo</span><b id="p7cyc-day">—</b></div>
+                    <div><span>Progreso</span><b id="p7cyc-progress-label">—</b></div>
+                    <div><span>Bloque</span><b id="p7cyc-height">—</b></div>
+                    <div><span>Precio BTC</span><b id="p7cyc-price">—</b></div>
+                    <div><span>Drawdown ATH</span><b id="p7cyc-drawdown">—</b></div>
+                    <div><span>Mercado</span><b id="p7cyc-market">—</b></div>
+                </div>
+                <div id="p7cyc-note" class="p7cyc-note">Modelo orientativo de 4 años. No es asesoría financiera.</div>
             </div>
             <div id="p7r-status" style="font-size:10px;color:#6b7280;margin-bottom:6px;">El gráfico se cargará al abrir esta pestaña.</div>
             <div style="background:#090d16;border:1px solid #1f2937;border-radius:10px;padding:4px;overflow:hidden;">
@@ -36096,4 +36125,268 @@ window.CryptoSecurityEngine = (function initCryptoSecurityEngine() {
         preset: loadPreset,
         getState: () => ({ ...strategyState })
     });
+})();
+
+// ============================================================================
+// PANEL 07 · BITCOIN CYCLE CLOCK (dentro de la pestaña Rainbow Chart)
+// Altura de bloque en vivo + fase del ciclo + cuenta atrás al próximo halving.
+// ============================================================================
+(function initPanel7BitcoinCycle() {
+    'use strict';
+
+    const CARD_ID = 'p7cyc-card';
+    const STYLE_ID = 'panel7-bitcoin-cycle-style';
+    const card = document.getElementById(CARD_ID);
+    if (!card || document.getElementById(STYLE_ID)) return;
+
+    const LAST_HALVING_DATE = Date.UTC(2024, 3, 20);
+    const LAST_HALVING_HEIGHT = 840000;
+    const NEXT_HALVING_HEIGHT = 1050000;
+    const BLOCK_SECONDS = 600;
+    const PHASES = [
+        { key: 'accumulation', label: '🌱 Acumulación post-halving', short: 'Acum.', start: 0, end: 180, color: '#3b82f6' },
+        { key: 'expansion', label: '🚀 Expansión / Bull', short: 'Expansión', start: 180, end: 540, color: '#10b981' },
+        { key: 'distribution', label: '🔥 Distribución / Techo', short: 'Techo', start: 540, end: 720, color: '#f59e0b' },
+        { key: 'bear', label: '🐻 Bear / Acumulación', short: 'Bear', start: 720, end: 1460, color: '#ef4444' }
+    ];
+
+    let loading = false;
+    let loaded = false;
+
+    function clamp(value, min, max) {
+        return Math.min(max, Math.max(min, value));
+    }
+
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (char) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[char]));
+    }
+
+    async function fetchText(url, timeoutMs = 8000) {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            const response = await fetch(url, { signal: controller.signal, cache: 'no-store', credentials: 'omit' });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return await response.text();
+        } finally {
+            window.clearTimeout(timer);
+        }
+    }
+
+    async function fetchJson(url, timeoutMs = 8000) {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            const response = await fetch(url, { signal: controller.signal, cache: 'no-store', credentials: 'omit' });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return await response.json();
+        } finally {
+            window.clearTimeout(timer);
+        }
+    }
+
+    function phaseForDay(day) {
+        return PHASES.find((phase) => day < phase.end) || PHASES[PHASES.length - 1];
+    }
+
+    function marketPhase(price, ath, ma200) {
+        if (!Number.isFinite(price)) return { label: 'Sin precio', color: '#9ca3af' };
+        const drawdown = Number.isFinite(ath) && ath > 0 ? ((price / ath) - 1) * 100 : null;
+        if (drawdown != null && drawdown <= -70) return { label: 'Bear profundo / Capitulación', color: '#ef4444' };
+        if (Number.isFinite(ma200) && price < ma200) return { label: 'Corrección / Bajo MA200', color: '#f59e0b' };
+        if (drawdown != null && drawdown <= -20) return { label: 'Recuperación / Rango', color: '#3b82f6' };
+        if (drawdown != null && drawdown > -10) return { label: 'Expansión / Cerca de ATH', color: '#10b981' };
+        return { label: 'Transición', color: '#9ca3af' };
+    }
+
+    function dateShort(date) {
+        return date.toLocaleDateString('es-ES', { day: '2-digit', month: 'short', year: 'numeric' });
+    }
+
+    function setText(id, value) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = value;
+    }
+
+    async function loadCycle(force) {
+        if (loading) return;
+        if (loaded && !force) return;
+        loading = true;
+        setText('p7cyc-phase', '⏳ Calculando ciclo…');
+        setText('p7cyc-sub', 'Leyendo altura de bloque y precio de BTC…');
+
+        let height = null;
+        let heightEstimated = false;
+        let price = null;
+        let ath = null;
+        let ma200 = null;
+
+        try {
+            const raw = await fetchText('https://mempool.space/api/blocks/tip/height', 8000);
+            const parsed = Number(String(raw).trim());
+            if (Number.isFinite(parsed) && parsed > 800000) height = parsed;
+        } catch (error) {
+            // Se intenta Blockstream y, si falla, se estima por fecha.
+        }
+
+        if (height == null) {
+            try {
+                const raw = await fetchText('https://blockstream.info/api/blocks/tip/height', 6000);
+                const parsed = Number(String(raw).trim());
+                if (Number.isFinite(parsed) && parsed > 800000) height = parsed;
+            } catch (error) {
+                // Se estima por fecha.
+            }
+        }
+
+        if (height == null) {
+            const elapsedDays = (Date.now() - LAST_HALVING_DATE) / 86400000;
+            height = Math.round(LAST_HALVING_HEIGHT + elapsedDays * 144);
+            heightEstimated = true;
+        }
+
+        try {
+            const klines = await fetchJson('https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=1500', 9000);
+            if (Array.isArray(klines) && klines.length) {
+                const closes = klines.map((row) => Number(row[4])).filter(Number.isFinite);
+                const highs = klines.map((row) => Number(row[2])).filter(Number.isFinite);
+                if (closes.length) {
+                    price = closes[closes.length - 1];
+                    ath = highs.length ? Math.max(...highs) : null;
+                    const last200 = closes.slice(-200);
+                    ma200 = last200.length ? last200.reduce((sum, value) => sum + value, 0) / last200.length : null;
+                }
+            }
+        } catch (error) {
+            // Sin klines: se intenta un precio simple.
+            try {
+                const spot = await fetchJson('https://api.coinbase.com/v2/prices/BTC-USD/spot', 8000);
+                const value = spot && spot.data ? Number(spot.data.amount) : null;
+                if (Number.isFinite(value) && value > 0) price = value;
+            } catch (fallbackError) {
+                // Sin precio.
+            }
+        }
+
+        const day = Math.max(0, ((height - LAST_HALVING_HEIGHT) * BLOCK_SECONDS) / 86400);
+        const remaining = Math.max(0, ((NEXT_HALVING_HEIGHT - height) * BLOCK_SECONDS) / 86400);
+        const progress = clamp(((height - LAST_HALVING_HEIGHT) / (NEXT_HALVING_HEIGHT - LAST_HALVING_HEIGHT)) * 100, 0, 100);
+        const phase = phaseForDay(day);
+        const market = marketPhase(price, ath, ma200);
+        const drawdown = Number.isFinite(price) && Number.isFinite(ath) && ath > 0 ? ((price / ath) - 1) * 100 : null;
+        const nextDate = new Date(Date.now() + remaining * 86400000);
+
+        const phaseEl = document.getElementById('p7cyc-phase');
+        if (phaseEl) {
+            phaseEl.textContent = phase.label;
+            phaseEl.style.color = phase.color;
+        }
+        setText('p7cyc-sub', `Día ${Math.floor(day)} del ciclo · Mercado: ${market.label}${heightEstimated ? ' · altura estimada' : ''}`);
+        setText('p7cyc-days', String(Math.ceil(remaining)));
+        setText('p7cyc-next-date', `días · ${dateShort(nextDate)}`);
+        setText('p7cyc-day', String(Math.floor(day)));
+        setText('p7cyc-progress-label', `${progress.toFixed(1)}%`);
+        setText('p7cyc-height', height.toLocaleString('en-US'));
+        setText('p7cyc-price', Number.isFinite(price) ? `$${price.toLocaleString('en-US', { maximumFractionDigits: 0 })}` : '—');
+        setText('p7cyc-drawdown', drawdown != null ? `${drawdown.toFixed(1)}%` : '—');
+        const drawdownEl = document.getElementById('p7cyc-drawdown');
+        if (drawdownEl) drawdownEl.style.color = drawdown != null && drawdown < 0 ? '#fca5a5' : '#6ee7b7';
+        setText('p7cyc-market', market.label);
+        const marketEl = document.getElementById('p7cyc-market');
+        if (marketEl) marketEl.style.color = market.color;
+
+        const bar = document.getElementById('p7cyc-bar');
+        if (bar) bar.style.width = `${progress.toFixed(1)}%`;
+
+        const timeline = document.getElementById('p7cyc-timeline');
+        if (timeline) {
+            const segments = PHASES.map((entry) => (
+                `<div class="p7cyc-seg" style="flex:${entry.end - entry.start};background:${entry.color}18;color:${entry.color};" title="${esc(entry.label)}">${esc(entry.short)}</div>`
+            )).join('');
+            timeline.innerHTML = `<div class="p7cyc-segments">${segments}<div class="p7cyc-marker" style="left:${progress.toFixed(2)}%"><i></i></div></div>
+                <div class="p7cyc-timeline-labels"><span>Halving · abr 2024</span><span>Próximo halving · ${dateShort(nextDate)}</span></div>`;
+        }
+
+        setText('p7cyc-note', `Halving anterior: 20 abr 2024 · Próximo halving estimado: ${dateShort(nextDate)}. Modelo orientativo de 4 años: acumulación → expansión → techo → bear. La fase de mercado usa precio vs ATH y MA200. No es asesoría financiera.`);
+        const badge = document.getElementById('p7cyc-badge');
+        if (badge) {
+            const short = { accumulation: '🌱 Acum.', expansion: '🚀 Bull', distribution: '🔥 Techo', bear: '🐻 Bear' }[phase.key] || phase.label;
+            badge.textContent = `${short} · ${Math.ceil(remaining)}d para halving`;
+            badge.style.color = phase.color;
+            badge.style.borderColor = `${phase.color}55`;
+        }
+        loaded = true;
+        loading = false;
+    }
+
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        .p7cyc-card { background:#111827; border:1px solid #1f2937; border-radius:10px; padding:10px 12px; margin-bottom:10px; }
+        .p7cyc-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; }
+        .p7cyc-main { min-width:220px; flex:1; }
+        .p7cyc-eyebrow { font-size:8.5px; text-transform:uppercase; letter-spacing:.06em; color:#f59e0b; font-weight:800; }
+        .p7cyc-phase { font-size:16px; font-weight:800; color:#f59e0b; margin-top:2px; line-height:1.2; }
+        .p7cyc-sub { font-size:9.5px; color:#9ca3af; margin-top:2px; line-height:1.4; }
+        .p7cyc-count { text-align:right; display:flex; flex-direction:column; align-items:flex-end; gap:1px; }
+        .p7cyc-count span { font-size:8px; color:#9ca3af; text-transform:uppercase; letter-spacing:.05em; }
+        .p7cyc-count strong { font-size:26px; line-height:1.05; color:#fff; }
+        .p7cyc-count small { font-size:8.5px; color:#6b7280; }
+        .p7cyc-count button { margin-top:4px; background:#1f2937; border:1px solid #374151; color:#d1d5db; border-radius:5px; padding:2px 6px; cursor:pointer; font-size:10px; }
+        .p7cyc-count button:hover { border-color:#f59e0b; color:#fcd34d; }
+        .p7cyc-progress { height:7px; background:#0b0e14; border:1px solid #1f2937; border-radius:99px; overflow:hidden; margin:9px 0 7px; }
+        .p7cyc-progress i { display:block; height:100%; width:0; background:linear-gradient(90deg,#3b82f6,#10b981,#f59e0b,#ef4444); transition:width .4s ease; }
+        .p7cyc-timeline { margin-bottom:8px; }
+        .p7cyc-segments { position:relative; display:flex; height:22px; border-radius:5px; overflow:hidden; border:1px solid #1f2937; }
+        .p7cyc-seg { display:flex; align-items:center; justify-content:center; font-size:7px; color:#9ca3af; border-right:1px solid #0b0e14; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; padding:0 2px; }
+        .p7cyc-seg:last-child { border-right:0; }
+        .p7cyc-marker { position:absolute; top:0; bottom:0; width:2px; background:#fff; transform:translateX(-1px); box-shadow:0 0 6px #fff; }
+        .p7cyc-marker i { position:absolute; top:-3px; left:-2px; width:6px; height:6px; background:#fff; border-radius:50%; }
+        .p7cyc-timeline-labels { display:flex; justify-content:space-between; font-size:7.5px; color:#6b7280; margin-top:2px; gap:6px; }
+        .p7cyc-meta { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:5px; }
+        .p7cyc-meta div { background:#0b0e14; border:1px solid #1f2937; border-radius:5px; padding:5px 6px; }
+        .p7cyc-meta span { display:block; font-size:7.5px; color:#9ca3af; text-transform:uppercase; letter-spacing:.03em; }
+        .p7cyc-meta b { display:block; font-size:10px; color:#e5e7eb; margin-top:2px; }
+        .p7cyc-note { font-size:8.5px; color:#6b7280; margin-top:6px; line-height:1.45; }
+        @media (max-width: 560px) {
+            .p7cyc-seg { font-size:0; }
+            .p7cyc-count { align-items:flex-start; }
+            .p7cyc-count strong { font-size:22px; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    const refresh = document.getElementById('p7cyc-refresh');
+    if (refresh) refresh.addEventListener('click', () => loadCycle(true));
+
+    const badge = document.getElementById('p7cyc-badge');
+    if (badge) {
+        badge.addEventListener('click', () => {
+            const tab = document.querySelector('#p7m-tabbar [data-p7m-tab="3"]');
+            if (tab) tab.click();
+        });
+    }
+
+    const modal = document.getElementById('panel7-golden-rules-modal');
+    if (modal) {
+        const modalObserver = new MutationObserver(() => {
+            if (modal.style.display === 'block') loadCycle(false);
+        });
+        modalObserver.observe(modal, { attributes: true, attributeFilter: ['style'] });
+        if (modal.style.display === 'block') loadCycle(false);
+    }
+
+    const rainbowTab = document.querySelector('#p7m-tabbar [data-p7m-tab="3"]');
+    if (rainbowTab) rainbowTab.addEventListener('click', () => loadCycle(false));
+
+    const pane3 = document.getElementById('p7m-pane-3');
+    if (pane3) {
+        const observer = new MutationObserver(() => {
+            if (pane3.style.display === 'block') loadCycle(false);
+        });
+        observer.observe(pane3, { attributes: true, attributeFilter: ['style'] });
+        if (pane3.style.display === 'block') loadCycle(false);
+    }
 })();
