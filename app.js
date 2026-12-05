@@ -20586,11 +20586,11 @@
             <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
                 <div>
                     <div style="font-size:15px;font-weight:bold;color:#f59e0b;">🌈 Bitcoin Rainbow Chart</div>
-                    <div style="font-size:10.5px;color:#9ca3af;">Vista oficial de BlockchainCenter · se carga bajo demanda.</div>
+                    <div style="font-size:10.5px;color:#9ca3af;">Snapshot oficial limpio · un solo gráfico, sin publicidad.</div>
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-                    <button id="p7r-reload" type="button" class="p7m-mini-btn">🔄 Recargar</button>
-                    <a class="p7m-link" href="https://www.blockchaincenter.net/es/bitcoin-rainbow-chart/" target="_blank" rel="noopener noreferrer">Abrir en pestaña nueva ↗</a>
+                    <button id="p7r-reload" type="button" class="p7m-mini-btn">🔄 Actualizar</button>
+                    <a class="p7m-link" href="https://www.blockchaincenter.net/es/bitcoin-rainbow-chart/" target="_blank" rel="noopener noreferrer">Versión interactiva ↗</a>
                 </div>
             </div>
             <div id="p7cyc-card" class="p7cyc-card">
@@ -20620,15 +20620,15 @@
                 <div id="p7cyc-note" class="p7cyc-note">Modelo orientativo de 4 años. No es asesoría financiera.</div>
             </div>
             <div id="p7r-status" style="font-size:10px;color:#6b7280;margin-bottom:6px;">El gráfico se cargará al abrir esta pestaña.</div>
-            <div style="background:#090d16;border:1px solid #1f2937;border-radius:10px;padding:4px;overflow:hidden;">
-                <iframe id="p7r-frame" title="Bitcoin Rainbow Chart de BlockchainCenter" data-loaded="0" data-src="https://www.blockchaincenter.net/es/bitcoin-rainbow-chart/" style="width:100%;height:68vh;min-height:480px;border:0;border-radius:8px;background:#0b0e14;display:block;"></iframe>
+            <div style="background:#090d16;border:1px solid #1f2937;border-radius:10px;padding:6px;overflow:hidden;">
+                <img id="p7r-image" alt="Bitcoin Rainbow Chart · snapshot oficial de BlockchainCenter" style="display:block;width:100%;height:auto;border-radius:8px;background:#0b0e14;" />
             </div>
             <div id="p7r-fallback" style="display:none;margin-top:8px;font-size:10.5px;color:#f59e0b;background:#111827;border:1px solid #f59e0b;border-radius:8px;padding:8px;line-height:1.5;">
-                ⚠️ Si el gráfico no carga (bloqueo de terceros, red lenta o móvil), ábrelo directamente:
+                ⚠️ Si la imagen no carga (bloqueo de terceros, red lenta o móvil), abre la versión interactiva:
                 <a href="https://www.blockchaincenter.net/es/bitcoin-rainbow-chart/" target="_blank" rel="noopener noreferrer" style="color:#60a5fa;font-weight:bold;">BlockchainCenter · Bitcoin Rainbow Chart ↗</a>
             </div>
             <div style="font-size:9.5px;color:#6b7280;line-height:1.5;margin-top:8px;">
-                El contenido pertenece a BlockchainCenter y se muestra embebido. Puede tardar unos segundos y no está disponible sin conexión.
+                Imagen oficial de BlockchainCenter (snapshot diario). La publicidad y el resto de gráficos de su web no se cargan aquí; para explorar detalles usa «Versión interactiva».
             </div>
         </div>
 
@@ -21280,57 +21280,74 @@
     }
 
     // ------------------------------------------------------------------------
-    // RAINBOW CHART (iframe bajo demanda)
+    // RAINBOW CHART (snapshot oficial limpio, sin iframe ni publicidad)
     // ------------------------------------------------------------------------
-    const RAINBOW_URL = 'https://www.blockchaincenter.net/es/bitcoin-rainbow-chart/';
+    const RAINBOW_SNAPSHOT = 'https://www.blockchaincenter.net/api/og/rainbow-chart-snapshot/';
     let rainbowTimer = null;
+    let rainbowLoadedKey = '';
+
+    function rainbowDayKey() {
+        const now = new Date();
+        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    }
+
+    function rainbowSrc(force) {
+        const params = new URLSearchParams({ d: rainbowDayKey(), v: 'yaxis2' });
+        if (force) params.set('t', String(Date.now()));
+        return `${RAINBOW_SNAPSHOT}?${params.toString()}`;
+    }
 
     function loadRainbow(force) {
-        const frame = document.getElementById('p7r-frame');
+        const image = document.getElementById('p7r-image');
         const status = document.getElementById('p7r-status');
         const fallback = document.getElementById('p7r-fallback');
-        if (!frame) return;
-        if (frame.getAttribute('data-loaded') === '1' && !force) return;
+        if (!image) return;
+        const key = rainbowDayKey();
+        if (rainbowLoadedKey === key && !force) return;
 
         window.clearTimeout(rainbowTimer);
-        if (force) {
-            frame.setAttribute('data-loaded', '0');
-            frame.src = 'about:blank';
-        }
         if (status) {
-            status.textContent = '⏳ Cargando el Rainbow Chart de BlockchainCenter…';
+            status.textContent = '⏳ Cargando el snapshot oficial del Rainbow Chart…';
             status.style.color = '#f59e0b';
         }
         if (fallback) fallback.style.display = 'none';
-
-        const target = frame.getAttribute('data-src') || RAINBOW_URL;
-        window.setTimeout(() => { frame.src = target; }, force ? 120 : 0);
+        image.setAttribute('data-pending', '1');
+        image.src = rainbowSrc(force);
 
         rainbowTimer = window.setTimeout(() => {
-            if (frame.getAttribute('data-loaded') !== '1') {
-                if (status) {
-                    status.textContent = '⚠️ El gráfico está tardando o el navegador bloqueó el iframe. Usa «Abrir en pestaña nueva».';
-                    status.style.color = '#ef4444';
-                }
-                if (fallback) fallback.style.display = 'block';
+            if (image.getAttribute('data-pending') !== '1') return;
+            if (status) {
+                status.textContent = '⚠️ La imagen está tardando o el navegador bloqueó la descarga. Usa «Versión interactiva».';
+                status.style.color = '#ef4444';
             }
-        }, 15000);
+            if (fallback) fallback.style.display = 'block';
+        }, 12000);
     }
 
-    const rainbowFrame = document.getElementById('p7r-frame');
-    if (rainbowFrame) {
-        rainbowFrame.addEventListener('load', () => {
-            const src = rainbowFrame.getAttribute('src') || '';
-            if (!src || src === 'about:blank') return;
-            rainbowFrame.setAttribute('data-loaded', '1');
+    const rainbowImage = document.getElementById('p7r-image');
+    if (rainbowImage) {
+        rainbowImage.addEventListener('load', () => {
+            rainbowImage.removeAttribute('data-pending');
+            rainbowLoadedKey = rainbowDayKey();
             window.clearTimeout(rainbowTimer);
             const status = document.getElementById('p7r-status');
             const fallback = document.getElementById('p7r-fallback');
             if (status) {
-                status.textContent = '✅ Rainbow Chart cargado · BlockchainCenter';
+                status.textContent = `✅ Rainbow Chart actualizado · ${rainbowDayKey()}`;
                 status.style.color = '#10b981';
             }
             if (fallback) fallback.style.display = 'none';
+        });
+        rainbowImage.addEventListener('error', () => {
+            rainbowImage.removeAttribute('data-pending');
+            window.clearTimeout(rainbowTimer);
+            const status = document.getElementById('p7r-status');
+            const fallback = document.getElementById('p7r-fallback');
+            if (status) {
+                status.textContent = '⚠️ No se pudo cargar el snapshot del Rainbow Chart.';
+                status.style.color = '#ef4444';
+            }
+            if (fallback) fallback.style.display = 'block';
         });
     }
     document.getElementById('p7r-reload').addEventListener('click', () => loadRainbow(true));
