@@ -36390,3 +36390,985 @@ window.CryptoSecurityEngine = (function initCryptoSecurityEngine() {
         if (pane3.style.display === 'block') loadCycle(false);
     }
 })();
+
+// ============================================================================
+// PANEL 07 · PESTAÑA BENNER · CICLO MACRO + VALIDADOR DUAL TRADFI/CRIPTO
+// No modifica pestañas previas: añade pestaña, panel, estado y estilos.
+// ============================================================================
+(function initPanel7BennerTab() {
+    'use strict';
+
+    const TAB_ID = 'p7b-tab';
+    const PANE_ID = 'p7b-pane';
+    const STYLE_ID = 'panel7-benner-style';
+    const MODAL_ID = 'panel7-golden-rules-modal';
+    const TABBAR_ID = 'p7m-tabbar';
+    const PANE3_ID = 'p7m-pane-3';
+
+    if (document.getElementById(TAB_ID) || document.getElementById(PANE_ID)) return;
+
+    const modal = document.getElementById(MODAL_ID);
+    const tabbar = document.getElementById(TABBAR_ID);
+    const pane3 = document.getElementById(PANE3_ID);
+    if (!modal || !tabbar || !pane3) return;
+
+    const A_YEARS = [1927, 1945, 1965, 1981, 1999, 2019, 2035, 2053];
+    const B_YEARS = [1926, 1935, 1945, 1953, 1962, 1972, 1980, 1989, 1999, 2007, 2016, 2026, 2034, 2043, 2053];
+    const C_YEARS = [1924, 1931, 1942, 1951, 1958, 1969, 1978, 1985, 1996, 2005, 2012, 2023, 2032, 2039, 2050, 2059];
+    const HALVING_START = Date.UTC(2024, 3, 20);
+    const HALVING_END = Date.UTC(2028, 3, 20);
+    const CACHE_MS = 300000;
+    const FNG_ES = {
+        'Extreme Fear': 'Miedo extremo',
+        'Fear': 'Miedo',
+        'Neutral': 'Neutral',
+        'Greed': 'Codicia',
+        'Extreme Greed': 'Codicia extrema'
+    };
+
+    const eventMap = new Map();
+    function addEvent(year, type) {
+        const entry = eventMap.get(year) || { year, types: new Set() };
+        entry.types.add(type);
+        eventMap.set(year, entry);
+    }
+    A_YEARS.forEach((year) => addEvent(year, 'A'));
+    B_YEARS.forEach((year) => addEvent(year, 'B'));
+    C_YEARS.forEach((year) => addEvent(year, 'C'));
+
+    const EVENTS = [...eventMap.values()]
+        .sort((a, b) => a.year - b.year)
+        .map((entry) => {
+            const types = [...entry.types].sort();
+            const type = types.includes('A') ? 'A' : (types.includes('B') ? 'B' : 'C');
+            return {
+                year: entry.year,
+                types,
+                type,
+                color: type === 'A' ? '#ef4444' : (type === 'B' ? '#f59e0b' : '#10b981')
+            };
+        });
+
+    let liveCache = { at: 0, data: null };
+    let liveLoading = false;
+    let currentZone = null;
+    let currentYearFloat = 2026;
+    let viewMode = 'modern';
+    let hoveredYear = null;
+    let nodePositions = [];
+    let drawRaf = null;
+
+    function esc(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, (char) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[char]));
+    }
+
+    function clamp(value, min, max) {
+        return Math.min(max, Math.max(min, value));
+    }
+
+    function setText(id, value) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = value;
+    }
+
+    function fmtUsd(value) {
+        if (!Number.isFinite(value)) return '—';
+        if (value >= 1e6) return `$${(value / 1e6).toFixed(2)}M`;
+        if (value >= 1e3) return `$${(value / 1e3).toFixed(1)}K`;
+        return `$${value.toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
+    }
+
+    function fmtPrice(value) {
+        if (!Number.isFinite(value)) return '—';
+        return `$${value.toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
+    }
+
+    function eventMeaning(event) {
+        const types = event.types;
+        if (types.includes('A') && types.includes('B')) return 'Pánico + techo: doble aviso de máxima cautela.';
+        if (types.includes('A')) return 'Pánico / crisis: proteger capital y esperar capitulación.';
+        if (types.includes('B')) return 'Precios altos / vender: reducir exposición y asegurar ganancias.';
+        return 'Precios bajos / comprar: acumular con paciencia y gestión de riesgo.';
+    }
+
+    function zoneFor(now) {
+        const year = now.getFullYear();
+        currentYearFloat = year + now.getMonth() / 12;
+        const exact = EVENTS.find((event) => event.year === year);
+        if (exact) {
+            const isAB = exact.types.includes('A') && exact.types.includes('B');
+            const label = isAB
+                ? `Zona A/B (${year}) — Pánico / Techo`
+                : (exact.type === 'A'
+                    ? `Zona A (${year}) — Pánico`
+                    : (exact.type === 'B'
+                        ? `Zona B (${year}) — Techo / Toma de Ganancias`
+                        : `Zona C (${year}) — Suelo / Compra`));
+            return {
+                key: exact.type === 'A' ? 'A' : (exact.type === 'B' ? 'B' : 'C'),
+                types: exact.types,
+                short: isAB ? 'A/B' : exact.type,
+                label,
+                sub: `Año exacto del ciclo · ${currentYearFloat.toFixed(1)}`,
+                color: exact.color,
+                risk: exact.type === 'A' || exact.type === 'B',
+                accum: exact.type === 'C',
+                exact: true
+            };
+        }
+
+        let prev = null;
+        let next = null;
+        EVENTS.forEach((event) => {
+            if (event.year <= year) prev = event;
+            if (!next && event.year > year) next = event;
+        });
+        if (!prev) prev = EVENTS[0];
+        if (!next) next = EVENTS[EVENTS.length - 1];
+
+        const rising = prev.type === 'C' && next.type !== 'C';
+        if (rising) {
+            return {
+                key: 'C_B',
+                types: ['C', 'B'],
+                short: 'C→B',
+                label: `Tramo C → B (${currentYearFloat.toFixed(1)}) — Alcista`,
+                sub: `Entre ${prev.year} (C) y ${next.year} (${next.types.join('/')})`,
+                color: '#3b82f6',
+                risk: false,
+                accum: true,
+                exact: false
+            };
+        }
+        if (prev.type !== 'C' && next.type !== 'C') {
+            return {
+                key: 'B_A',
+                types: [prev.type, next.type],
+                short: `${prev.type}→${next.type}`,
+                label: `Tramo ${prev.type} → ${next.type} (${currentYearFloat.toFixed(1)}) — Distribución / Techo`,
+                sub: `Entre ${prev.year} (${prev.type}) y ${next.year} (${next.types.join('/')})`,
+                color: '#f59e0b',
+                risk: true,
+                accum: false,
+                exact: false
+            };
+        }
+        const postPanic = prev.type === 'A';
+        return {
+            key: postPanic ? 'A_C' : 'B_C',
+            types: [prev.type, 'C'],
+            short: postPanic ? 'A→C' : 'B→C',
+            label: `Tramo ${postPanic ? 'A' : 'B'} → C (${currentYearFloat.toFixed(1)}) — Enfriamiento`,
+            sub: `Entre ${prev.year} (${prev.type}) y ${next.year} (C)`,
+            color: postPanic ? '#ef4444' : '#f59e0b',
+            risk: true,
+            accum: false,
+            exact: false
+        };
+    }
+
+    function nextYear(list, year) {
+        return list.filter((value) => value > year).sort((a, b) => a - b)[0] || null;
+    }
+
+    function yearsLeft(year) {
+        return year == null ? null : Math.max(0, year - currentYearFloat);
+    }
+
+    function matrixGuidance(zone) {
+        const key = zone.key;
+        if (key === 'A') {
+            return {
+                tradfi: 'Pánico macro: proteger capital, reducir deuda y esperar capitulación. No comprar el primer gap; la liquidez es la prioridad.',
+                crypto: 'Año A de pánico macro. El ciclo cripto (~4 años) puede divergir del calendario Benner: no busques suelo en el primer gap; espera capitulación, 200W SMA y reconquista de estructura 4H/1D.'
+            };
+        }
+        if (key === 'B') {
+            return {
+                tradfi: 'Zona B de techo macro: reducir exposición extendida, subir liquidez y adoptar postura defensiva de cara al año siguiente. Asegurar ganancias por tramos.',
+                crypto: 'El ciclo cripto (~4 años) es más corto que Benner (7–11 años). No vendas por calendario: valida con 200W SMA, F&G, liquidez y estructura 4H/1D. Si el sentimiento está extendido, toma parciales; si ya hay miedo, DCA escalonado.'
+            };
+        }
+        if (key === 'C') {
+            return {
+                tradfi: 'Zona C de suelo macro: acumulación selectiva, entradas escalonadas y foco en calidad. Mantener liquidez para oportunidades.',
+                crypto: 'Viento macro favorable, pero no compres por calendario. Confirma con 200W SMA, F&G, liquidez y estructura 4H/1D; el ciclo cripto puede adelantarse o retrasarse.'
+            };
+        }
+        if (key === 'C_B') {
+            return {
+                tradfi: 'Tramo C → B: ciclo macro constructivo. Mantener exposición con stops, sin apalancar de más y asegurando ganancias en extensiones.',
+                crypto: 'Fase alcista macro. No confundir contexto favorable con señal de compra ciega: gestiona riesgo, usa 200W SMA y toma parciales si el sentimiento entra en codicia extrema.'
+            };
+        }
+        if (key === 'B_A') {
+            return {
+                tradfi: 'Tramo B → A: distribución / techo macro. Reducir exposición, asegurar ganancias y preparar liquidez antes del pánico.',
+                crypto: 'Tramo de distribución macro. El ciclo cripto puede divergir del calendario: toma parciales, vigila 200W SMA y no persigas rupturas tardías.'
+            };
+        }
+        if (key === 'A_C') {
+            return {
+                tradfi: 'Post-pánico: priorizar liquidez y selectividad. El suelo se confirma, no se adivina; evita comprar el primer rebote.',
+                crypto: 'Post-pánico macro. Espera capitulación y reconquista de estructura; DCA escalonado solo con confirmación, 200W SMA y liquidez.'
+            };
+        }
+        return {
+            tradfi: 'Tramo B → C: enfriamiento macro. Reducir riesgo, asegurar ganancias y esperar confirmación del suelo.',
+            crypto: 'Tramo de enfriamiento. El ciclo cripto puede divergir: prioriza estructura 4H/1D, 200W SMA, F&G y liquidez sobre el calendario.'
+        };
+    }
+
+    function computeVerdict(zone, data) {
+        const fng = Number.isFinite(data.fng) ? data.fng : null;
+        const ratio = Number.isFinite(data.ratio) ? data.ratio : null;
+        if (fng == null && ratio == null) {
+            return {
+                icon: '⚪',
+                title: 'SIN DATOS DE VALIDACIÓN',
+                message: `Benner marca ${zone.label}. No se pudo consultar F&G ni la 200W SMA; revisa las fuentes antes de actuar.`,
+                color: '#9ca3af'
+            };
+        }
+        if (zone.risk) {
+            const panic = zone.key === 'A' || zone.key === 'A_C';
+            if ((fng != null && fng >= 68) || (ratio != null && ratio >= 2.4)) {
+                return {
+                    icon: '🔴',
+                    title: 'CONFLUENCIA DE RIESGO',
+                    message: panic
+                        ? 'Año A de pánico macro y cripto extendido: priorizar liquidez, protección de capital y evitar FOMO.'
+                        : 'Macro tradicional y Cripto están extendidos. Priorizar toma de ganancias parciales, subir stablecoins y evitar FOMO.',
+                    color: '#ef4444'
+                };
+            }
+            if ((fng != null && fng <= 42) || (ratio != null && ratio <= 1.5)) {
+                return {
+                    icon: '🟡',
+                    title: 'DIVERGENCIA TRADFI vs. CRIPTO',
+                    message: panic
+                        ? 'Pánico macro en TradFi, pero Bitcoin ya muestra descuento/miedo on-chain. No vender en pánico; DCA escalonado y estructura 4H/1D.'
+                        : 'Benner marca cautela macro tradicional, pero Bitcoin ya muestra descuento/miedo on-chain. No vender en pánico; usar DCA escalonado y respetar estructura 4H/1D.',
+                    color: '#f59e0b'
+                };
+            }
+            return {
+                icon: '🟠',
+                title: 'CAUTELA SELECTIVA',
+                message: panic
+                    ? 'Año A de pánico macro: mantener liquidez, stops estrictos y esperar capitulación; no buscar suelo en el primer gap.'
+                    : 'Zona de techo macro en TradFi. Mantener stops estrictos y asegurar ganancias por tramos.',
+                color: '#f59e0b'
+            };
+        }
+        if ((fng != null && fng <= 45) || (ratio != null && ratio <= 1.6)) {
+            return {
+                icon: '🟢',
+                title: 'CONFLUENCIA DE ACUMULACIÓN',
+                message: 'Viento macro favorable y precios atractivos en cripto.',
+                color: '#10b981'
+            };
+        }
+        return {
+            icon: '🔵',
+            title: 'EXPANSIÓN EN CURSO',
+            message: 'Ciclo macro constructivo; gestionar riesgo si el sentimiento cripto entra en codicia extrema.',
+            color: '#3b82f6'
+        };
+    }
+
+    function setVerdict(verdict) {
+        const card = document.getElementById('p7b-verdict');
+        const title = document.getElementById('p7b-verdict-title');
+        const message = document.getElementById('p7b-verdict-message');
+        const badge = document.getElementById('p7b-verdict-badge');
+        if (card) {
+            card.style.borderColor = `${verdict.color}88`;
+            card.style.background = `${verdict.color}0d`;
+        }
+        if (title) {
+            title.textContent = `${verdict.icon} ${verdict.title}`;
+            title.style.color = verdict.color;
+        }
+        if (message) message.textContent = verdict.message;
+        if (badge) {
+            badge.textContent = verdict.icon;
+            badge.style.color = verdict.color;
+            badge.style.borderColor = `${verdict.color}55`;
+        }
+    }
+
+    function setLiveLoading() {
+        ['p7b-btc', 'p7b-ratio', 'p7b-sma', 'p7b-fng', 'p7b-fng-class', 'p7b-halving', 'p7b-halving-sub'].forEach((id) => setText(id, '…'));
+        setText('p7b-live-status', 'Consultando F&G y 200W SMA…');
+        setVerdict({
+            icon: '⏳',
+            title: 'VALIDANDO CONFLUENCIA',
+            message: 'Consultando Fear & Greed y la media de 200 semanas de BTC…',
+            color: '#9ca3af'
+        });
+    }
+
+    function applyLive(data) {
+        const halvingPct = data.halvingPct;
+        const halvingDays = data.halvingDays;
+        setText('p7b-btc', fmtPrice(data.btcPrice));
+        setText('p7b-ratio', Number.isFinite(data.ratio) ? `${data.ratio.toFixed(2)}x` : '—');
+        setText('p7b-sma', Number.isFinite(data.sma200w) ? `SMA ${fmtPrice(data.sma200w)}` : 'SMA —');
+        setText('p7b-fng', Number.isFinite(data.fng) ? String(Math.round(data.fng)) : '—');
+        setText('p7b-fng-class', data.fngClass || '—');
+        setText('p7b-halving', Number.isFinite(halvingPct) ? `${halvingPct.toFixed(1)}%` : '—');
+        setText('p7b-halving-sub', Number.isFinite(halvingDays) ? `faltan ${Math.ceil(halvingDays)} días` : '—');
+
+        const ratioEl = document.getElementById('p7b-ratio');
+        if (ratioEl) {
+            ratioEl.style.color = !Number.isFinite(data.ratio) ? '#e5e7eb'
+                : (data.ratio >= 2.4 ? '#fca5a5' : (data.ratio <= 1.5 ? '#6ee7b7' : '#fcd34d'));
+        }
+        const fngEl = document.getElementById('p7b-fng');
+        if (fngEl) {
+            fngEl.style.color = !Number.isFinite(data.fng) ? '#e5e7eb'
+                : (data.fng <= 25 ? '#6ee7b7' : (data.fng >= 75 ? '#fca5a5' : '#fcd34d'));
+        }
+        setText('p7b-live-status', (data.fng == null && data.ratio == null)
+            ? 'Sin respuesta de F&G/Binance'
+            : `Actualizado ${new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}`);
+        const liveLine = document.getElementById('p7b-crypto-live');
+        if (liveLine) {
+            liveLine.textContent = `Validación en vivo: FNG ${Number.isFinite(data.fng) ? Math.round(data.fng) : '—'} · 200W ${Number.isFinite(data.ratio) ? `${data.ratio.toFixed(2)}x` : '—'} · Halving ${Number.isFinite(halvingPct) ? `${halvingPct.toFixed(1)}%` : '—'}.`;
+        }
+        setVerdict(computeVerdict(currentZone || zoneFor(new Date()), data));
+    }
+
+    function halvingStats() {
+        const now = Date.now();
+        const total = HALVING_END - HALVING_START;
+        const elapsed = now - HALVING_START;
+        return {
+            halvingPct: clamp((elapsed / total) * 100, 0, 100),
+            halvingDays: Math.max(0, Math.ceil((HALVING_END - now) / 86400000))
+        };
+    }
+
+    async function fetchJson(url, timeoutMs = 8000) {
+        const attempt = async (target) => {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const response = await fetch(target, { signal: controller.signal, cache: 'no-store', credentials: 'omit' });
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                return await response.json();
+            } finally {
+                window.clearTimeout(timer);
+            }
+        };
+        try {
+            return await attempt(url);
+        } catch (error) {
+            return attempt('https://api.allorigins.win/raw?url=' + encodeURIComponent(url));
+        }
+    }
+
+    async function loadLive(force) {
+        if (liveLoading) return;
+        if (!force && liveCache.data && (Date.now() - liveCache.at) < CACHE_MS) {
+            applyLive(liveCache.data);
+            return;
+        }
+        liveLoading = true;
+        setLiveLoading();
+        const results = await Promise.allSettled([
+            fetchJson('https://api.alternative.me/fng/?limit=1&format=json', 8000),
+            fetchJson('https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1w&limit=210', 9000)
+        ]);
+
+        let fng = null;
+        let fngClass = '';
+        if (results[0].status === 'fulfilled') {
+            const item = results[0].value && Array.isArray(results[0].value.data) ? results[0].value.data[0] : null;
+            if (item) {
+                const value = Number(item.value);
+                if (Number.isFinite(value)) fng = value;
+                const classification = String(item.value_classification || '');
+                fngClass = FNG_ES[classification] || classification;
+            }
+        }
+
+        let btcPrice = null;
+        let sma200w = null;
+        let ratio = null;
+        if (results[1].status === 'fulfilled' && Array.isArray(results[1].value)) {
+            const closes = results[1].value.map((row) => Number(row[4])).filter(Number.isFinite);
+            if (closes.length) {
+                btcPrice = closes[closes.length - 1];
+                const last200 = closes.slice(-200);
+                sma200w = last200.reduce((sum, value) => sum + value, 0) / last200.length;
+                ratio = sma200w > 0 ? btcPrice / sma200w : null;
+            }
+        }
+
+        const halving = halvingStats();
+        const data = { fng, fngClass, btcPrice, sma200w, ratio, ...halving, at: Date.now() };
+        liveCache = { at: Date.now(), data };
+        liveLoading = false;
+        applyLive(data);
+    }
+
+    function renderStatic() {
+        const now = new Date();
+        const zone = zoneFor(now);
+        currentZone = zone;
+
+        setText('p7b-zone-year', zone.exact ? String(now.getFullYear()) : currentYearFloat.toFixed(1));
+        setText('p7b-zone-label', zone.label);
+        setText('p7b-zone-sub', zone.sub);
+        const zoneCard = document.getElementById('p7b-zone-card');
+        if (zoneCard) zoneCard.style.borderLeftColor = zone.color;
+        const zoneLabel = document.getElementById('p7b-zone-label');
+        if (zoneLabel) zoneLabel.style.color = zone.color;
+
+        const nextC = nextYear(C_YEARS, now.getFullYear());
+        const nextB = nextYear(B_YEARS, now.getFullYear());
+        const nextA = nextYear(A_YEARS, now.getFullYear());
+        [['c', nextC, '#10b981'], ['b', nextB, '#f59e0b'], ['a', nextA, '#ef4444']].forEach(([key, year, color]) => {
+            const yearEl = document.getElementById(`p7b-next-${key}`);
+            const subEl = document.getElementById(`p7b-next-${key}-sub`);
+            if (yearEl) {
+                yearEl.textContent = year != null ? String(year) : '—';
+                yearEl.style.color = color;
+            }
+            if (subEl) {
+                const left = yearsLeft(year);
+                subEl.textContent = left == null ? '—' : `faltan ${left.toFixed(1)} años`;
+            }
+        });
+
+        const guidance = matrixGuidance(zone);
+        setText('p7b-tradfi-text', guidance.tradfi);
+        setText('p7b-crypto-text', guidance.crypto);
+
+        if (liveCache.data && (Date.now() - liveCache.at) < CACHE_MS) applyLive(liveCache.data);
+        else setLiveLoading();
+
+        scheduleDraw();
+    }
+
+    function scheduleDraw() {
+        if (drawRaf) return;
+        drawRaf = window.requestAnimationFrame(() => {
+            drawRaf = null;
+            draw();
+        });
+    }
+
+    function roundRect(ctx, x, y, width, height, radius) {
+        const r = Math.min(radius, width / 2, height / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.arcTo(x + width, y, x + width, y + height, r);
+        ctx.arcTo(x + width, y + height, x, y + height, r);
+        ctx.arcTo(x, y + height, x, y, r);
+        ctx.arcTo(x, y, x + width, y, r);
+        ctx.closePath();
+    }
+
+    function draw() {
+        const wrap = document.getElementById('p7b-canvas-wrap');
+        const canvas = document.getElementById('p7b-canvas');
+        if (!wrap || !canvas) return;
+        const width = wrap.clientWidth;
+        if (width < 60) return;
+        const height = width < 620 ? 320 : 370;
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        canvas.width = Math.round(width * dpr);
+        canvas.height = Math.round(height * dpr);
+        canvas.style.width = '100%';
+        canvas.style.height = `${height}px`;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, width, height);
+        ctx.fillStyle = '#0b0e14';
+        ctx.fillRect(0, 0, width, height);
+
+        const compact = width < 620;
+        const padLeft = compact ? 64 : 84;
+        const padRight = 16;
+        const padTop = 28;
+        const padBottom = 36;
+        const plotLeft = padLeft;
+        const plotRight = width - padRight;
+        const plotTop = padTop;
+        const plotBottom = height - padBottom;
+        const yA = plotTop + 10;
+        const yB = (plotTop + plotBottom) / 2;
+        const yC = plotBottom - 10;
+        const view = viewMode === 'full' ? { start: 1924, end: 2059 } : { start: 1996, end: 2039 };
+        const xOf = (year) => plotLeft + ((year - view.start) / (view.end - view.start)) * (plotRight - plotLeft);
+        const visible = EVENTS.filter((event) => event.year >= view.start && event.year <= view.end);
+        nodePositions = [];
+
+        ctx.font = `${compact ? 7 : 8}px sans-serif`;
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'left';
+        const guides = [
+            ['A · Pánico', yA, '#ef4444'],
+            ['B · Vender / Altos', yB, '#f59e0b'],
+            ['C · Comprar / Bajos', yC, '#10b981']
+        ];
+        guides.forEach(([label, y, color]) => {
+            ctx.strokeStyle = `${color}44`;
+            ctx.setLineDash([4, 5]);
+            ctx.beginPath();
+            ctx.moveTo(plotLeft, y);
+            ctx.lineTo(plotRight, y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = color;
+            ctx.fillText(label, 8, y);
+        });
+
+        ctx.font = `${compact ? 6.5 : 7}px sans-serif`;
+        for (let year = Math.ceil(view.start / 10) * 10; year <= view.end; year += 10) {
+            const x = xOf(year);
+            ctx.strokeStyle = 'rgba(55,65,81,.32)';
+            ctx.setLineDash([2, 4]);
+            ctx.beginPath();
+            ctx.moveTo(x, plotTop);
+            ctx.lineTo(x, plotBottom);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = '#4b5563';
+            ctx.textAlign = 'center';
+            ctx.fillText(String(year), x, plotBottom + 14);
+        }
+
+        const points = visible.map((event) => ({
+            event,
+            x: xOf(event.year),
+            y: event.type === 'A' ? yA : (event.type === 'B' ? yB : yC)
+        }));
+
+        if (points.length > 1) {
+            ctx.beginPath();
+            points.forEach((point, index) => {
+                if (index === 0) ctx.moveTo(point.x, point.y);
+                else ctx.lineTo(point.x, point.y);
+            });
+            ctx.lineJoin = 'round';
+            ctx.lineCap = 'round';
+            ctx.strokeStyle = 'rgba(56,189,248,.35)';
+            ctx.lineWidth = 7;
+            ctx.stroke();
+            ctx.strokeStyle = '#fbbf24';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+        }
+
+        let lastLabelX = -999;
+        let lastLabelY = -999;
+        points.forEach((point) => {
+            const event = point.event;
+            const hovered = hoveredYear === event.year;
+            ctx.beginPath();
+            ctx.arc(point.x, point.y, hovered ? 6 : 4, 0, Math.PI * 2);
+            ctx.fillStyle = event.color;
+            ctx.fill();
+            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = '#0b0e14';
+            ctx.stroke();
+            if (hovered) {
+                ctx.beginPath();
+                ctx.arc(point.x, point.y, 9, 0, Math.PI * 2);
+                ctx.strokeStyle = event.color;
+                ctx.lineWidth = 1;
+                ctx.stroke();
+            }
+            if (event.types.includes('A') && event.types.includes('B')) {
+                ctx.beginPath();
+                ctx.arc(point.x, yB, 2.5, 0, Math.PI * 2);
+                ctx.fillStyle = '#f59e0b';
+                ctx.fill();
+                ctx.beginPath();
+                ctx.moveTo(point.x, yB);
+                ctx.lineTo(point.x, point.y);
+                ctx.strokeStyle = 'rgba(245,158,11,.4)';
+                ctx.setLineDash([2, 3]);
+                ctx.stroke();
+                ctx.setLineDash([]);
+            }
+
+            const isValley = event.type === 'C';
+            let labelY = isValley ? point.y + 13 : point.y - 9;
+            if (Math.abs(point.x - lastLabelX) < 24 && Math.abs(labelY - lastLabelY) < 10) {
+                labelY += isValley ? 10 : -10;
+            }
+            ctx.fillStyle = '#cbd5e1';
+            ctx.font = `${compact ? 7 : 8}px sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(String(event.year), point.x, labelY);
+            lastLabelX = point.x;
+            lastLabelY = labelY;
+            nodePositions.push({ x: point.x, y: point.y, event });
+        });
+
+        if (currentYearFloat >= view.start && currentYearFloat <= view.end && points.length) {
+            const xNow = xOf(currentYearFloat);
+            let yNow = yB;
+            const exactPoint = points.find((point) => point.event.year === Math.floor(currentYearFloat));
+            if (exactPoint) yNow = exactPoint.y;
+            else {
+                for (let index = 0; index < points.length - 1; index += 1) {
+                    const left = points[index];
+                    const right = points[index + 1];
+                    if (currentYearFloat >= left.event.year && currentYearFloat <= right.event.year) {
+                        const span = right.event.year - left.event.year || 1;
+                        const t = (currentYearFloat - left.event.year) / span;
+                        yNow = left.y + (right.y - left.y) * t;
+                        break;
+                    }
+                }
+            }
+
+            ctx.save();
+            ctx.setLineDash([5, 4]);
+            ctx.strokeStyle = 'rgba(59,130,246,.85)';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(xNow, plotTop);
+            ctx.lineTo(xNow, plotBottom);
+            ctx.stroke();
+            ctx.restore();
+
+            ctx.beginPath();
+            ctx.arc(xNow, yNow, 6, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(59,130,246,.25)';
+            ctx.fill();
+            ctx.strokeStyle = '#3b82f6';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            const zone = currentZone || zoneFor(new Date());
+            const text = `HOY ${currentYearFloat.toFixed(1)} · ${zone.short}`;
+            ctx.font = 'bold 9px sans-serif';
+            const textWidth = ctx.measureText(text).width;
+            const pillWidth = textWidth + 12;
+            const pillX = clamp(xNow - pillWidth / 2, plotLeft, plotRight - pillWidth);
+            const pillY = Math.max(plotTop + 1, yNow - 30);
+            roundRect(ctx, pillX, pillY, pillWidth, 18, 6);
+            ctx.fillStyle = 'rgba(11,26,51,.95)';
+            ctx.fill();
+            ctx.strokeStyle = '#3b82f6';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.fillStyle = '#bfdbfe';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(text, pillX + 6, pillY + 12);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pestaña y panel
+    // ------------------------------------------------------------------------
+    const tab = document.createElement('button');
+    tab.id = TAB_ID;
+    tab.type = 'button';
+    tab.className = 'p7m-tab';
+    tab.setAttribute('data-p7b-tab', 'benner');
+    tab.innerHTML = '📅 Ciclo Benner';
+    tab.title = 'Ciclo macro de Benner + validador dual TradFi/Cripto';
+    const strategiesTab = document.getElementById('p7t-tab');
+    if (strategiesTab) strategiesTab.insertAdjacentElement('afterend', tab);
+    else tabbar.appendChild(tab);
+
+    const pane = document.createElement('div');
+    pane.id = PANE_ID;
+    pane.style.display = 'none';
+    pane.innerHTML = `
+        <div class="p7b-head">
+            <div>
+                <div class="p7b-title">📅 Ciclo Macro de Benner + Validador Dual</div>
+                <div class="p7b-sub">Ciclo de 7–11 años vs. ciclo cripto de ~4 años · validación en vivo sin API key</div>
+            </div>
+            <div class="p7b-persist">Fuentes públicas<br /><span id="p7b-live-status">Sin validar</span></div>
+        </div>
+
+        <div class="p7b-kpis">
+            <div class="p7b-kpi p7b-zone" id="p7b-zone-card">
+                <span>Posición actual Benner</span>
+                <strong id="p7b-zone-year">—</strong>
+                <div id="p7b-zone-label">Cargando…</div>
+                <small id="p7b-zone-sub">—</small>
+            </div>
+            <div class="p7b-kpi">
+                <span>Cuenta regresiva de hitos</span>
+                <div class="p7b-milestones">
+                    <div><span>Próximo Suelo (C)</span><b id="p7b-next-c">—</b><small id="p7b-next-c-sub">—</small></div>
+                    <div><span>Próximo Techo (B)</span><b id="p7b-next-b">—</b><small id="p7b-next-b-sub">—</small></div>
+                    <div><span>Próximo Pánico (A)</span><b id="p7b-next-a">—</b><small id="p7b-next-a-sub">—</small></div>
+                </div>
+            </div>
+            <div class="p7b-kpi">
+                <div class="p7b-kpi-head"><span>Pulso cripto real (en vivo)</span><button id="p7b-refresh" type="button" title="Actualizar validación">🔄</button></div>
+                <div class="p7b-live-grid">
+                    <div><span>BTC</span><b id="p7b-btc">—</b></div>
+                    <div><span>200W SMA</span><b id="p7b-ratio">—</b><small id="p7b-sma">—</small></div>
+                    <div><span>Fear &amp; Greed</span><b id="p7b-fng">—</b><small id="p7b-fng-class">—</small></div>
+                    <div><span>Ciclo Halving</span><b id="p7b-halving">—</b><small id="p7b-halving-sub">—</small></div>
+                </div>
+            </div>
+            <div class="p7b-kpi p7b-verdict" id="p7b-verdict">
+                <div class="p7b-kpi-head"><span>Veredicto dual</span><span id="p7b-verdict-badge">—</span></div>
+                <strong id="p7b-verdict-title">⏳ Validando…</strong>
+                <p id="p7b-verdict-message">Consultando F&amp;G y 200W SMA…</p>
+            </div>
+        </div>
+
+        <div class="p7b-chart-card">
+            <div class="p7b-chart-head">
+                <div><strong>📈 Zigzag interactivo de Benner</strong><span>Guías A/B/C · nodos por año · línea HOY</span></div>
+                <select id="p7b-view" class="p7b-select">
+                    <option value="modern">📍 Ventana Moderna (1996–2039)</option>
+                    <option value="full">📜 Mapa Completo (1924–2059)</option>
+                </select>
+            </div>
+            <div class="p7b-canvas-wrap" id="p7b-canvas-wrap">
+                <canvas id="p7b-canvas" aria-label="Gráfico del ciclo de Benner"></canvas>
+                <div id="p7b-tooltip" class="p7b-tooltip" hidden></div>
+            </div>
+            <div class="p7b-chart-note">Pasa el cursor por un año para ver su lectura operativa. La línea azul punteada marca HOY.</div>
+        </div>
+
+        <div class="p7b-matrix">
+            <div class="p7b-matrix-card p7b-tradfi">
+                <h4>🏛️ Mercado Tradicional (Bolsa / Macro)</h4>
+                <p id="p7b-tradfi-text">—</p>
+            </div>
+            <div class="p7b-matrix-card p7b-crypto">
+                <h4>₿ Mercado Cripto (BTC / Altcoins 4H–1D)</h4>
+                <p id="p7b-crypto-text">—</p>
+                <div id="p7b-crypto-live" class="p7b-crypto-live">Validación en vivo pendiente.</div>
+            </div>
+        </div>
+
+        <details class="p7b-backtest">
+            <summary>📊 Backtest Honesto: Aciertos y Fallos Históricos</summary>
+            <div class="p7b-backtest-body">
+                <table class="p7b-table">
+                    <thead><tr><th>Año / Periodo</th><th>Señal</th><th>Resultado</th><th>Lectura</th></tr></thead>
+                    <tbody>
+                        <tr><td>1972, 1980, 1989, 1999, 2007</td><td>Techo B</td><td>Caídas posteriores</td><td>✅ 5 de los últimos 6 techos B precedieron caídas en bolsa.</td></tr>
+                        <tr><td>1965</td><td>Pánico A</td><td>Sin pánico relevante</td><td>❌ Fallo: no todo año A implica crash.</td></tr>
+                        <tr><td>2016 → 2017</td><td>Techo B 2016</td><td>2017 siguió alcista</td><td>❌ Señal prematura; el mercado extendió el ciclo.</td></tr>
+                        <tr><td>2019</td><td>Pánico A 2019</td><td>El pánico llegó en marzo 2020</td><td>❌ Desfase temporal; el calendario no marca el día.</td></tr>
+                    </tbody>
+                </table>
+                <p>Benner es una brújula de contexto, nunca una señal aislada. Úsalo con 200W SMA, F&amp;G, liquidez y estructura 4H/1D.</p>
+            </div>
+        </details>
+        <div class="p7b-foot">La brújula de Benner es contexto, no una señal aislada. El ciclo cripto (~4 años) es más corto que el de Benner (7–11 años).</div>
+    `;
+    const strategiesPane = document.getElementById('p7t-pane');
+    if (strategiesPane) strategiesPane.insertAdjacentElement('afterend', pane);
+    else pane3.insertAdjacentElement('afterend', pane);
+
+    // ------------------------------------------------------------------------
+    // Estilos
+    // ------------------------------------------------------------------------
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        .p7b-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
+        .p7b-title { font-size:16px; font-weight:800; color:#f59e0b; line-height:1.2; }
+        .p7b-sub { font-size:10px; color:#9ca3af; margin-top:2px; }
+        .p7b-persist { font-size:9px; color:#6b7280; text-align:right; line-height:1.55; }
+        .p7b-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:7px; margin-bottom:10px; }
+        .p7b-kpi { background:#111827; border:1px solid #1f2937; border-radius:9px; padding:9px 10px; min-width:0; }
+        .p7b-kpi > span:first-child, .p7b-kpi-head > span:first-child { display:block; font-size:8.5px; text-transform:uppercase; letter-spacing:.04em; color:#9ca3af; }
+        .p7b-zone { border-left:3px solid #f59e0b; }
+        .p7b-zone strong { display:block; font-size:24px; line-height:1.1; color:#fff; margin:2px 0; }
+        #p7b-zone-label { font-size:10px; font-weight:800; color:#f59e0b; line-height:1.35; }
+        #p7b-zone-sub { display:block; font-size:8.5px; color:#6b7280; margin-top:3px; line-height:1.35; }
+        .p7b-milestones { display:grid; grid-template-columns:repeat(3,1fr); gap:5px; margin-top:4px; }
+        .p7b-milestones > div { background:#0b0e14; border:1px solid #1f2937; border-radius:5px; padding:5px; min-width:0; }
+        .p7b-milestones span { display:block; font-size:7.5px; color:#9ca3af; line-height:1.25; }
+        .p7b-milestones b { display:block; font-size:15px; color:#e5e7eb; margin-top:2px; line-height:1.1; }
+        .p7b-milestones small { display:block; font-size:7.5px; color:#6b7280; margin-top:2px; }
+        .p7b-kpi-head { display:flex; justify-content:space-between; align-items:center; gap:6px; }
+        .p7b-kpi-head button { background:#0b0e14; border:1px solid #374151; color:#d1d5db; border-radius:5px; padding:1px 5px; font-size:9px; cursor:pointer; }
+        .p7b-kpi-head button:hover { border-color:#3b82f6; color:#93c5fd; }
+        .p7b-live-grid { display:grid; grid-template-columns:1fr 1fr; gap:5px; margin-top:5px; }
+        .p7b-live-grid > div { background:#0b0e14; border:1px solid #1f2937; border-radius:5px; padding:4px 5px; min-width:0; }
+        .p7b-live-grid span { display:block; font-size:7.5px; color:#9ca3af; }
+        .p7b-live-grid b { display:block; font-size:11px; color:#e5e7eb; margin-top:1px; }
+        .p7b-live-grid small { display:block; font-size:7.5px; color:#6b7280; margin-top:1px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .p7b-verdict { border-color:#374151; }
+        .p7b-verdict strong { display:block; font-size:11px; font-weight:800; margin-top:5px; line-height:1.25; }
+        .p7b-verdict p { margin:4px 0 0; font-size:9px; color:#cbd5e1; line-height:1.45; }
+        #p7b-verdict-badge { font-size:13px; border:1px solid #374151; border-radius:99px; padding:1px 5px; }
+        .p7b-chart-card { background:#111827; border:1px solid #1f2937; border-radius:9px; padding:9px 10px; margin-bottom:10px; }
+        .p7b-chart-head { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap; margin-bottom:6px; }
+        .p7b-chart-head strong { display:block; font-size:11px; color:#f59e0b; }
+        .p7b-chart-head span { display:block; font-size:8.5px; color:#6b7280; margin-top:1px; }
+        .p7b-select { background:#0b0e14; border:1px solid #374151; color:#d1d5db; border-radius:5px; padding:5px 7px; font-size:9.5px; }
+        .p7b-canvas-wrap { position:relative; width:100%; background:#0b0e14; border:1px solid #1f2937; border-radius:7px; overflow:visible; }
+        .p7b-canvas-wrap canvas { display:block; width:100%; border-radius:7px; }
+        .p7b-tooltip { position:absolute; z-index:5; max-width:230px; background:#151924; border:1px solid #3b82f6; border-radius:6px; padding:6px 8px; pointer-events:none; box-shadow:0 8px 22px rgba(0,0,0,.5); }
+        .p7b-tooltip strong { display:block; font-size:9px; color:#93c5fd; }
+        .p7b-tooltip span { display:block; font-size:8.5px; color:#d1d5db; line-height:1.4; margin-top:2px; }
+        .p7b-chart-note { font-size:8px; color:#6b7280; margin-top:5px; line-height:1.4; }
+        .p7b-matrix { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:10px; }
+        .p7b-matrix-card { background:#111827; border:1px solid #1f2937; border-radius:9px; padding:10px; }
+        .p7b-tradfi { border-left:3px solid #f59e0b; }
+        .p7b-crypto { border-left:3px solid #10b981; }
+        .p7b-matrix-card h4 { margin:0 0 5px; font-size:10px; color:#f59e0b; }
+        .p7b-crypto h4 { color:#10b981; }
+        .p7b-matrix-card p { margin:0; font-size:9.5px; color:#cbd5e1; line-height:1.5; }
+        .p7b-crypto-live { margin-top:7px; padding-top:6px; border-top:1px solid #1f2937; font-size:8.5px; color:#93c5fd; line-height:1.4; }
+        .p7b-backtest { background:#111827; border:1px solid #1f2937; border-radius:9px; padding:8px 10px; margin-bottom:8px; }
+        .p7b-backtest summary { cursor:pointer; color:#f59e0b; font-size:10.5px; font-weight:700; list-style:none; }
+        .p7b-backtest summary::-webkit-details-marker { display:none; }
+        .p7b-backtest summary::before { content:'▸ '; }
+        .p7b-backtest[open] summary::before { content:'▾ '; }
+        .p7b-backtest-body { margin-top:7px; }
+        .p7b-table { width:100%; border-collapse:collapse; font-size:9px; text-align:left; }
+        .p7b-table th { background:#0b0e14; color:#9ca3af; padding:5px; border-bottom:1px solid #1f2937; }
+        .p7b-table td { padding:5px; border-bottom:1px solid #1f2937; color:#cbd5e1; vertical-align:top; }
+        .p7b-backtest-body p { margin:7px 0 0; font-size:8.5px; color:#6b7280; line-height:1.45; }
+        .p7b-foot { font-size:8.5px; color:#6b7280; line-height:1.45; }
+        @media (max-width: 760px) {
+            .p7b-kpis { grid-template-columns:1fr; }
+            .p7b-matrix { grid-template-columns:1fr; }
+            .p7b-milestones { grid-template-columns:1fr 1fr 1fr; }
+        }
+        @media (max-width: 480px) {
+            .p7b-milestones { grid-template-columns:1fr; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    // ------------------------------------------------------------------------
+    // Eventos
+    // ------------------------------------------------------------------------
+    const showBenner = () => {
+        ['p7m-pane-1', 'p7m-pane-2', 'p7m-pane-3', 'p7j-pane', 'p7s-pane', 'p7t-pane'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) el.style.display = 'none';
+        });
+        pane.style.display = 'block';
+        hoveredYear = null;
+        const tooltip = document.getElementById('p7b-tooltip');
+        if (tooltip) tooltip.hidden = true;
+        document.querySelectorAll('#p7m-tabbar .p7m-tab').forEach((button) => {
+            button.classList.toggle('is-active', button === tab);
+        });
+        renderStatic();
+        loadLive(false);
+        window.setTimeout(() => {
+            scheduleDraw();
+            draw();
+        }, 80);
+    };
+
+    const hideBenner = () => {
+        pane.style.display = 'none';
+        tab.classList.remove('is-active');
+    };
+
+    tab.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        showBenner();
+    });
+
+    document.querySelectorAll('#p7m-tabbar .p7m-tab').forEach((button) => {
+        if (button === tab) return;
+        button.addEventListener('click', hideBenner);
+    });
+
+    const refresh = document.getElementById('p7b-refresh');
+    if (refresh) refresh.addEventListener('click', () => loadLive(true));
+
+    const viewSelect = document.getElementById('p7b-view');
+    if (viewSelect) {
+        viewSelect.addEventListener('change', () => {
+            viewMode = viewSelect.value === 'full' ? 'full' : 'modern';
+            hoveredYear = null;
+            const tooltip = document.getElementById('p7b-tooltip');
+            if (tooltip) tooltip.hidden = true;
+            draw();
+        });
+    }
+
+    const canvas = document.getElementById('p7b-canvas');
+    if (canvas) {
+        canvas.addEventListener('mousemove', (event) => {
+            const wrap = document.getElementById('p7b-canvas-wrap');
+            const tooltip = document.getElementById('p7b-tooltip');
+            if (!wrap || !tooltip) return;
+            const rect = canvas.getBoundingClientRect();
+            const x = event.clientX - rect.left;
+            const y = event.clientY - rect.top;
+            let nearest = null;
+            let best = 16;
+            nodePositions.forEach((node) => {
+                const distance = Math.hypot(node.x - x, node.y - y);
+                if (distance < best) {
+                    best = distance;
+                    nearest = node;
+                }
+            });
+            const nextHover = nearest ? nearest.event.year : null;
+            if (nextHover !== hoveredYear) {
+                hoveredYear = nextHover;
+                draw();
+            }
+            if (!nearest) {
+                tooltip.hidden = true;
+                return;
+            }
+            const item = nearest.event;
+            tooltip.innerHTML = `<strong>${item.year} · ${esc(item.types.join(' / '))}</strong><span>${esc(eventMeaning(item))}</span>`;
+            tooltip.hidden = false;
+            const width = wrap.clientWidth;
+            let left = nearest.x + 12;
+            if (left + 230 > width) left = nearest.x - 230;
+            left = Math.max(4, Math.min(left, width - 234));
+            let top = nearest.y - 10;
+            if (top < 0) top = nearest.y + 14;
+            tooltip.style.left = `${left}px`;
+            tooltip.style.top = `${top}px`;
+        });
+        canvas.addEventListener('mouseleave', () => {
+            const tooltip = document.getElementById('p7b-tooltip');
+            if (tooltip) tooltip.hidden = true;
+            if (hoveredYear != null) {
+                hoveredYear = null;
+                draw();
+            }
+        });
+    }
+
+    const wrap = document.getElementById('p7b-canvas-wrap');
+    if (wrap && typeof ResizeObserver === 'function') {
+        const observer = new ResizeObserver(scheduleDraw);
+        observer.observe(wrap);
+    }
+    window.addEventListener('resize', scheduleDraw);
+
+    const modalObserver = new MutationObserver(() => {
+        if (modal.style.display !== 'block') return;
+        window.setTimeout(hideBenner, 0);
+    });
+    modalObserver.observe(modal, { attributes: true, attributeFilter: ['style'] });
+
+    if (modal.style.display === 'block') {
+        // Si el modal ya está abierto, no forzamos la pestaña; solo preparamos datos.
+    }
+
+    renderStatic();
+})();
