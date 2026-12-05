@@ -21303,6 +21303,15 @@
         const fallback = document.getElementById('p7r-fallback');
         if (!image) return;
         const key = rainbowDayKey();
+        if (!force && image.getAttribute('data-day') === key && image.complete && image.naturalWidth > 0) {
+            rainbowLoadedKey = key;
+            if (status) {
+                status.textContent = `✅ Rainbow Chart actualizado · ${key}`;
+                status.style.color = '#10b981';
+            }
+            if (fallback) fallback.style.display = 'none';
+            return;
+        }
         if (rainbowLoadedKey === key && !force) return;
 
         window.clearTimeout(rainbowTimer);
@@ -21315,19 +21324,30 @@
         image.src = rainbowSrc(force);
 
         rainbowTimer = window.setTimeout(() => {
+            if (image.complete && image.naturalWidth > 0) {
+                image.removeAttribute('data-pending');
+                rainbowLoadedKey = rainbowDayKey();
+                if (status) {
+                    status.textContent = `✅ Rainbow Chart actualizado · ${rainbowDayKey()}`;
+                    status.style.color = '#10b981';
+                }
+                if (fallback) fallback.style.display = 'none';
+                return;
+            }
             if (image.getAttribute('data-pending') !== '1') return;
             if (status) {
                 status.textContent = '⚠️ La imagen está tardando o el navegador bloqueó la descarga. Usa «Versión interactiva».';
                 status.style.color = '#ef4444';
             }
             if (fallback) fallback.style.display = 'block';
-        }, 12000);
+        }, 20000);
     }
 
     const rainbowImage = document.getElementById('p7r-image');
     if (rainbowImage) {
         rainbowImage.addEventListener('load', () => {
             rainbowImage.removeAttribute('data-pending');
+            rainbowImage.setAttribute('data-day', rainbowDayKey());
             rainbowLoadedKey = rainbowDayKey();
             window.clearTimeout(rainbowTimer);
             const status = document.getElementById('p7r-status');
