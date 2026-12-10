@@ -38135,3 +38135,454 @@ window.CryptoSecurityEngine = (function initCryptoSecurityEngine() {
     setLoss(25);
     renderAction(1);
 })();
+
+// ============================================================================
+// PANEL 07 · RAINBOW · VENTANAS DE 500 DÍAS ALREDEDOR DE CADA HALVING
+// Datos históricos fijos (precio medio diario USD, Blockchain.com).
+// Se inserta debajo del Bitcoin Cycle Clock, sin tocar las demás pestañas.
+// ============================================================================
+(function initPanel7HalvingWindows() {
+    'use strict';
+
+    const ANCHOR_ID = 'p7cyc-card';
+    const CARD_ID = 'p7h-card';
+    const STYLE_ID = 'panel7-halving-style';
+
+    if (document.getElementById(CARD_ID)) return;
+
+    const anchor = document.getElementById(ANCHOR_ID);
+    if (!anchor) return;
+
+    const HALVINGS = [
+        {
+            n: 1,
+            date: '2012-11-28',
+            preDate: '2011-07-17',
+            postDate: '2014-04-12',
+            prePrice: 14.07,
+            atPrice: 12.50,
+            postPrice: 423.40,
+            lowDate: '2011-11-22',
+            lowPrice: 2.30,
+            buyStartDate: '2011-10-21',
+            buyEndDate: '2011-11-28',
+            buyMaxPrice: 2.52
+        },
+        {
+            n: 2,
+            date: '2016-07-09',
+            preDate: '2015-02-25',
+            postDate: '2017-11-21',
+            prePrice: 239.94,
+            atPrice: 663.00,
+            postPrice: 8242.81,
+            lowDate: '2015-08-25',
+            lowPrice: 210.96,
+            buyStartDate: '2015-04-14',
+            buyEndDate: '2015-09-24',
+            buyMaxPrice: 231.52
+        },
+        {
+            n: 3,
+            date: '2020-05-11',
+            preDate: '2018-12-28',
+            postDate: '2021-09-23',
+            prePrice: 3638.90,
+            atPrice: 8754.46,
+            postPrice: 43604.76,
+            lowDate: '2019-02-08',
+            lowPrice: 3394.76,
+            buyStartDate: '2018-12-28',
+            buyEndDate: '2019-03-05',
+            buyMaxPrice: 3730.98
+        },
+        {
+            n: 4,
+            date: '2024-04-20',
+            preDate: '2022-12-07',
+            postDate: '2025-09-02',
+            prePrice: 17085.45,
+            atPrice: 63823.55,
+            postPrice: 109250.51,
+            lowDate: '2022-12-20',
+            lowPrice: 16439.89,
+            buyStartDate: '2022-12-07',
+            buyEndDate: '2023-01-12',
+            buyMaxPrice: 17934.60
+        }
+    ];
+
+    const MESES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+    const pctFmt = new Intl.NumberFormat('es-ES', { minimumFractionDigits: 1, maximumFractionDigits: 1, useGrouping: true });
+    const priceFmt = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 0, useGrouping: true });
+    const smallPriceFmt = new Intl.NumberFormat('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+    function fmtPct(value) {
+        return `${value >= 0 ? '+' : '-'}${pctFmt.format(Math.abs(value))}%`;
+    }
+
+    function fmtPp(value) {
+        return `${value >= 0 ? '+' : '-'}${pctFmt.format(Math.abs(value))} pp`;
+    }
+
+    function fmtPrice(value) {
+        return value >= 1000 ? `$${priceFmt.format(value)}` : `$${smallPriceFmt.format(value)}`;
+    }
+
+    function fmtDate(iso) {
+        const parts = String(iso).split('-').map(Number);
+        return `${parts[2]} ${MESES[parts[1] - 1]} ${parts[0]}`;
+    }
+
+    function fmtYear(iso) {
+        return String(iso).slice(0, 4);
+    }
+
+    function utcDay(iso) {
+        const parts = String(iso).split('-').map(Number);
+        return Date.UTC(parts[0], parts[1] - 1, parts[2]);
+    }
+
+    function relDays(iso, baseIso) {
+        return Math.round((utcDay(iso) - utcDay(baseIso)) / 86400000);
+    }
+
+    function addDays(iso, days) {
+        const date = new Date(utcDay(iso) + days * 86400000);
+        return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
+    }
+
+    function todayIso() {
+        const now = new Date();
+        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    }
+
+    function fmtRelRel(start, end) {
+        const fmt = (value) => `${value < 0 ? '-' : '+'}${Math.abs(value)}`;
+        return `${fmt(start)} a ${fmt(end)} d`;
+    }
+
+    const rows = HALVINGS.map((item) => {
+        const pre = ((item.atPrice / item.prePrice) - 1) * 100;
+        const post = ((item.postPrice / item.atPrice) - 1) * 100;
+        return {
+            ...item,
+            pre,
+            post,
+            delta: post - pre,
+            lowRel: relDays(item.lowDate, item.date),
+            buyStartRel: relDays(item.buyStartDate, item.date),
+            buyEndRel: relDays(item.buyEndDate, item.date),
+            lowDiscount: ((item.lowPrice / item.atPrice) - 1) * 100
+        };
+    });
+
+    const avg = (values) => values.reduce((sum, value) => sum + value, 0) / values.length;
+    const median = (values) => {
+        const sorted = [...values].sort((a, b) => a - b);
+        const mid = Math.floor(sorted.length / 2);
+        return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    };
+
+    const preValues = rows.map((row) => row.pre);
+    const postValues = rows.map((row) => row.post);
+    const deltaValues = rows.map((row) => row.delta);
+    const wins = rows.filter((row) => row.delta > 0).length;
+    const losers = rows.filter((row) => row.delta < 0);
+    const latest = rows[rows.length - 1];
+    const buyBeforeCount = rows.filter((row) => row.buyEndRel <= 0).length;
+    const avgLowDaysBefore = Math.round(avg(rows.map((row) => -row.lowRel)));
+    const avgLowDiscount = avg(rows.map((row) => row.lowDiscount));
+    const touchesWindowStart = rows.some((row) => row.buyStartRel <= -500);
+
+    function buySideLabel(row) {
+        if (row.buyEndRel <= 0) return { label: 'antes', cls: 'is-pre' };
+        if (row.buyStartRel >= 0) return { label: 'después', cls: 'is-post' };
+        return { label: 'mixto', cls: 'is-mixed' };
+    }
+
+    const NEXT_HALVING = '2028-04-20';
+    const medianBuyStart = Math.round(median(rows.map((row) => row.buyStartRel)));
+    const medianBuyEnd = Math.round(median(rows.map((row) => row.buyEndRel)));
+    const medianLowRel = Math.round(median(rows.map((row) => row.lowRel)));
+    const medianLowDiscount = median(rows.map((row) => row.lowDiscount));
+    const broadStartRel = Math.min(...rows.map((row) => row.buyStartRel));
+    const broadEndRel = Math.max(...rows.map((row) => row.buyEndRel));
+    const estStartIso = addDays(NEXT_HALVING, medianBuyStart);
+    const estEndIso = addDays(NEXT_HALVING, medianBuyEnd);
+    const estLowIso = addDays(NEXT_HALVING, medianLowRel);
+    const broadStartIso = addDays(NEXT_HALVING, broadStartRel);
+    const broadEndIso = addDays(NEXT_HALVING, broadEndRel);
+    const today = todayIso();
+    const daysToHalving = relDays(NEXT_HALVING, today);
+    const daysToStart = relDays(estStartIso, today);
+    const daysToEnd = relDays(estEndIso, today);
+    const daysToBroadStart = relDays(broadStartIso, today);
+    const daysToBroadEnd = relDays(broadEndIso, today);
+    const todayRel = relDays(today, NEXT_HALVING);
+    const todayLeft = Math.max(0, Math.min(100, ((todayRel + 500) / 1000) * 100));
+    const estBandLeft = Math.max(0, Math.min(100, ((medianBuyStart + 500) / 1000) * 100));
+    const estBandRight = Math.max(0, Math.min(100, ((medianBuyEnd + 500) / 1000) * 100));
+    const estBandWidth = Math.max(estBandRight - estBandLeft, 1.2);
+    const broadBandWidth = Math.max(((broadEndRel - broadStartRel) / 1000) * 100, 1.2);
+
+    let timingText;
+    if (daysToHalving <= 0) {
+        timingText = 'El halving estimado ya habría ocurrido; toca actualizar la estimación al siguiente ciclo.';
+    } else if (daysToStart > 0) {
+        const broadStatus = daysToBroadStart <= 0 ? 'El rango amplio ya está abierto' : `El rango amplio abre el ${fmtDate(broadStartIso)}`;
+        timingText = `Faltan ${daysToHalving} días para el halving. ${broadStatus}; la ventana central abre en ${daysToStart} días (${fmtDate(estStartIso)}).`;
+    } else if (daysToEnd >= 0) {
+        timingText = `Faltan ${daysToHalving} días para el halving; estás dentro de la ventana central estimada.`;
+    } else if (daysToBroadEnd >= 0) {
+        timingText = `La ventana central ya pasó; el rango amplio llega hasta ${fmtDate(broadEndIso)}.`;
+    } else {
+        timingText = `Las ventanas históricas de compra ya pasaron; faltan ${daysToHalving} días para el halving.`;
+    }
+
+    const estimateItem = `
+        <div class="p7h-buy-item p7h-buy-estimate">
+            <div class="p7h-buy-top">
+                <span>#5 · 2028</span>
+                <b>≈ ${fmtRelRel(medianBuyStart, medianBuyEnd)}</b>
+                <i class="is-est">estimado</i>
+            </div>
+            <div class="p7h-buy-track" title="Ventana central estimada: ${fmtDate(estStartIso)} a ${fmtDate(estEndIso)} | Rango amplio: ${fmtDate(broadStartIso)} a ${fmtDate(broadEndIso)}">
+                <span class="p7h-buy-band p7h-buy-band-wide" style="left:${((broadStartRel + 500) / 1000) * 100}%;width:${broadBandWidth}%;"></span>
+                <span class="p7h-buy-band" style="left:${estBandLeft}%;width:${estBandWidth}%;"></span>
+                <span class="p7h-buy-marker"></span>
+                <span class="p7h-buy-today" style="left:${todayLeft}%;" title="HOY · ${fmtDate(today)}"></span>
+            </div>
+            <div class="p7h-buy-scale"><span>-500 d</span><span>halving</span><span>+500 d</span></div>
+            <div class="p7h-est-grid">
+                <div>
+                    <span>Ventana central (mediana)</span>
+                    <b>${fmtDate(estStartIso)} – ${fmtDate(estEndIso)}</b>
+                    <small>mínimo estimado ≈ ${fmtDate(estLowIso)}</small>
+                </div>
+                <div>
+                    <span>Rango amplio (mín–máx histórico)</span>
+                    <b>${fmtDate(broadStartIso)} – ${fmtDate(broadEndIso)}</b>
+                    <small>descuento histórico ≈ ${pctFmt.format(Math.abs(medianLowDiscount))}% vs halving</small>
+                </div>
+            </div>
+            <div class="p7h-est-note">
+                Halving estimado: <b>${fmtDate(NEXT_HALVING)}</b> · ${timingText}<br>
+                Estimación basada en la mediana de los 4 halvings anteriores; no es una predicción ni una señal de compra.
+            </div>
+        </div>
+    `;
+
+    const card = document.createElement('div');
+    card.id = CARD_ID;
+    card.className = 'p7h-card';
+    card.innerHTML = `
+        <div class="p7h-head">
+            <div class="p7h-main">
+                <div class="p7h-eyebrow">🔁 Halving · ventana de 500 días</div>
+                <div class="p7h-title">Antes vs. después de cada halving</div>
+                <div class="p7h-sub">Precio medio diario 500 días antes y 500 después de cada halving, y su mejor zona histórica de compra.</div>
+            </div>
+            <div class="p7h-score">
+                <span>Después &gt; antes</span>
+                <strong id="p7h-wins">${wins} / ${rows.length}</strong>
+                <small>halvings completados</small>
+            </div>
+        </div>
+
+        <div class="p7h-kpis">
+            <div class="p7h-kpi">
+                <span>Promedio 500 d antes</span>
+                <b id="p7h-avg-pre">${fmtPct(avg(preValues))}</b>
+                <small>Mediana ${fmtPct(median(preValues))}</small>
+            </div>
+            <div class="p7h-kpi">
+                <span>Promedio 500 d después</span>
+                <b id="p7h-avg-post" class="pos">${fmtPct(avg(postValues))}</b>
+                <small>Mediana ${fmtPct(median(postValues))}</small>
+            </div>
+            <div class="p7h-kpi">
+                <span>Diferencia después − antes</span>
+                <b id="p7h-avg-delta" class="${avg(deltaValues) >= 0 ? 'delta-pos' : 'delta-neg'}">${fmtPp(avg(deltaValues))}</b>
+                <small>Mediana ${fmtPp(median(deltaValues))}</small>
+            </div>
+        </div>
+
+        <div class="p7h-table-wrap">
+            <table class="p7h-table" aria-label="Cambio de precio 500 días antes y después de cada halving de Bitcoin">
+                <thead>
+                    <tr>
+                        <th>Halving</th>
+                        <th>−500 d</th>
+                        <th>Halving</th>
+                        <th>+500 d</th>
+                        <th>Antes</th>
+                        <th>Después</th>
+                        <th>Δ después−antes</th>
+                    </tr>
+                </thead>
+                <tbody id="p7h-rows">
+                    ${rows.map((row) => `
+                        <tr class="${row === latest ? 'is-latest' : ''}">
+                            <td>
+                                <span class="p7h-row-title">#${row.n} · ${fmtDate(row.date)}${row === latest ? ' <i class="p7h-latest-tag">último</i>' : ''}</span>
+                                <span class="p7h-row-sub">${fmtDate(row.preDate)} → ${fmtDate(row.postDate)}</span>
+                                <span class="p7h-verdict ${row.delta >= 0 ? 'is-up' : 'is-down'}">${row.delta >= 0 ? 'Después mejor' : 'Antes mejor'}</span>
+                            </td>
+                            <td>${fmtPrice(row.prePrice)}</td>
+                            <td>${fmtPrice(row.atPrice)}</td>
+                            <td>${fmtPrice(row.postPrice)}</td>
+                            <td class="${row.pre >= 0 ? 'pos' : 'neg'}">${fmtPct(row.pre)}</td>
+                            <td class="${row.post >= 0 ? 'pos' : 'neg'}">${fmtPct(row.post)}</td>
+                            <td class="${row.delta >= 0 ? 'delta-pos' : 'delta-neg'}">${fmtPp(row.delta)}</td>
+                        </tr>
+                    `).join('')}
+                </tbody>
+            </table>
+        </div>
+
+        <div class="p7h-buy">
+            <div class="p7h-buy-head">
+                <div>
+                    <div class="p7h-buy-title">🎯 ¿En qué rango fue mejor comprar?</div>
+                    <div class="p7h-buy-sub">Mínimo de la ventana ±500 d y días con precio a ≤10% de ese mínimo. Incluye estimación para 2028.</div>
+                </div>
+                <div class="p7h-buy-score">${buyBeforeCount} / ${rows.length} antes</div>
+            </div>
+            <div class="p7h-buy-grid">
+                ${rows.map((row) => {
+                    const side = buySideLabel(row);
+                    const left = Math.max(0, Math.min(100, ((row.buyStartRel + 500) / 1000) * 100));
+                    const right = Math.max(0, Math.min(100, ((row.buyEndRel + 500) / 1000) * 100));
+                    const width = Math.max(right - left, 1.2);
+                    return `
+                        <div class="p7h-buy-item">
+                            <div class="p7h-buy-top">
+                                <span>#${row.n} · ${fmtYear(row.date)}</span>
+                                <b>${fmtRelRel(row.buyStartRel, row.buyEndRel)}</b>
+                                <i class="${side.cls}">${side.label}</i>
+                            </div>
+                            <div class="p7h-buy-track" title="Mínimo: ${fmtDate(row.lowDate)} · ${fmtPrice(row.lowPrice)} | Zona: ${fmtDate(row.buyStartDate)} a ${fmtDate(row.buyEndDate)} · hasta ${fmtPrice(row.buyMaxPrice)}">
+                                <span class="p7h-buy-band" style="left:${left}%;width:${width}%;"></span>
+                                <span class="p7h-buy-marker"></span>
+                            </div>
+                            <div class="p7h-buy-scale"><span>-500 d</span><span>halving</span><span>+500 d</span></div>
+                            <div class="p7h-buy-meta">
+                                ${fmtDate(row.buyStartDate)} – ${fmtDate(row.buyEndDate)}<br>
+                                mín. ${fmtDate(row.lowDate)} · ${fmtPrice(row.lowPrice)}–${fmtPrice(row.buyMaxPrice)} · ${fmtPct(row.lowDiscount)} vs halving
+                            </div>
+                        </div>
+                    `;
+                }).join('')}
+                ${estimateItem}
+            </div>
+            <div class="p7h-buy-read">
+                ${buyBeforeCount === rows.length
+                    ? `En <b>${buyBeforeCount} / ${rows.length}</b> halvings, el mínimo de la ventana llegó <b>antes</b> del halving.`
+                    : `El mínimo de la ventana llegó antes del halving en <b>${buyBeforeCount} de ${rows.length}</b> casos.`}
+                De media, el mínimo se alcanzó <b>${avgLowDaysBefore} días antes</b> y un <b>${pctFmt.format(Math.abs(avgLowDiscount))}%</b> por debajo del precio del halving.
+                Zona calculada a posteriori (≤10% sobre el mínimo): contexto histórico, no una señal de entrada.
+                ${touchesWindowStart ? ' Si el rango toca -500 d, el mínimo real podría estar antes del inicio de la ventana.' : ''}
+            </div>
+        </div>
+
+        <div class="p7h-read">
+            En <b>${wins} de ${rows.length}</b> halvings, los 500 días posteriores rindieron más que los 500 anteriores.
+            ${losers.length
+                ? `Excepción${losers.length > 1 ? 'es' : ''}: ${losers.map((row) => `<b>${fmtYear(row.date)}</b> (${fmtPp(row.delta)})`).join(', ')}.`
+                : 'Ningún halving completado muestra un resultado posterior peor que el previo.'}
+            ${latest.delta < 0
+                ? ` En el último ciclo, el precio ya venía ${fmtPct(latest.pre)} en los 500 días previos y sumó ${fmtPct(latest.post)} después.`
+                : ''}
+        </div>
+
+        <div class="p7h-note">
+            Fuente: Blockchain.com · precio medio diario en USD. Ventanas exactas de 500 días al cierre diario más cercano.
+            Muestra de 4 halvings con ciclos solapados: contexto histórico, no una predicción. El halving de 2028 aún no tiene ventana posterior; su mejor compra es una estimación basada en los 4 ciclos anteriores.
+        </div>
+    `;
+    anchor.insertAdjacentElement('afterend', card);
+
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        .p7h-card { background:#111827; border:1px solid #1f2937; border-left:3px solid #3b82f6; border-radius:10px; padding:10px 12px; margin-bottom:10px; }
+        .p7h-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; }
+        .p7h-main { min-width:220px; flex:1; }
+        .p7h-eyebrow { font-size:8.5px; text-transform:uppercase; letter-spacing:.06em; color:#3b82f6; font-weight:800; }
+        .p7h-title { font-size:14px; font-weight:800; color:#e5e7eb; margin-top:2px; line-height:1.2; }
+        .p7h-sub { font-size:9.5px; color:#9ca3af; margin-top:2px; line-height:1.4; }
+        .p7h-score { text-align:right; display:flex; flex-direction:column; align-items:flex-end; gap:1px; }
+        .p7h-score span { font-size:8px; color:#9ca3af; text-transform:uppercase; letter-spacing:.05em; }
+        .p7h-score strong { font-size:24px; line-height:1.05; color:#10b981; }
+        .p7h-score small { font-size:8.5px; color:#6b7280; }
+        .p7h-kpis { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; margin:8px 0; }
+        .p7h-kpi { background:#0b0e14; border:1px solid #1f2937; border-radius:5px; padding:5px 6px; min-width:0; }
+        .p7h-kpi span { display:block; font-size:7.5px; color:#9ca3af; text-transform:uppercase; letter-spacing:.03em; }
+        .p7h-kpi b { display:block; font-size:14px; color:#e5e7eb; margin-top:2px; line-height:1.1; }
+        .p7h-kpi small { display:block; font-size:7.5px; color:#6b7280; margin-top:1px; }
+        .p7h-table-wrap { overflow-x:auto; border:1px solid #1f2937; border-radius:6px; -webkit-overflow-scrolling:touch; }
+        .p7h-table { width:100%; min-width:660px; border-collapse:collapse; font-size:8.5px; font-variant-numeric:tabular-nums; }
+        .p7h-table th { background:#0b0e14; color:#9ca3af; padding:5px 6px; border-bottom:1px solid #1f2937; text-align:right; font-weight:700; white-space:nowrap; }
+        .p7h-table th:first-child { text-align:left; }
+        .p7h-table td { padding:5px 6px; border-top:1px solid #1f2937; color:#cbd5e1; text-align:right; white-space:nowrap; vertical-align:top; }
+        .p7h-table td:first-child { text-align:left; white-space:normal; min-width:150px; }
+        .p7h-table tr.is-latest { background:rgba(59,130,246,.07); }
+        .p7h-row-title { display:block; color:#e5e7eb; font-weight:700; line-height:1.25; }
+        .p7h-row-sub { display:block; color:#6b7280; font-size:7.5px; margin-top:1px; line-height:1.3; }
+        .p7h-latest-tag { font-style:normal; font-size:7px; font-weight:700; color:#93c5fd; border:1px solid #3b82f6; border-radius:99px; padding:0 4px; margin-left:3px; }
+        .p7h-verdict { display:inline-block; margin-top:3px; font-size:7px; font-weight:800; border-radius:99px; padding:0 5px; line-height:1.5; border:1px solid #374151; }
+        .p7h-verdict.is-up { color:#6ee7b7; border-color:#10b981; background:rgba(16,185,129,.1); }
+        .p7h-verdict.is-down { color:#fcd34d; border-color:#f59e0b; background:rgba(245,158,11,.1); }
+        .p7h-table .pos { color:#6ee7b7; }
+        .p7h-table .neg { color:#fca5a5; }
+        .p7h-table .delta-pos { color:#93c5fd; }
+        .p7h-table .delta-neg { color:#fcd34d; }
+        .p7h-kpi b.pos { color:#6ee7b7; }
+        .p7h-kpi b.delta-pos { color:#93c5fd; }
+        .p7h-kpi b.delta-neg { color:#fcd34d; }
+        .p7h-buy { margin-top:8px; background:#0b0e14; border:1px solid #1f2937; border-radius:7px; padding:8px; }
+        .p7h-buy-head { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap; }
+        .p7h-buy-title { font-size:10px; font-weight:800; color:#10b981; }
+        .p7h-buy-sub { font-size:8px; color:#6b7280; margin-top:1px; line-height:1.35; }
+        .p7h-buy-score { font-size:8.5px; font-weight:800; color:#6ee7b7; border:1px solid #10b981; background:rgba(16,185,129,.1); border-radius:99px; padding:2px 7px; white-space:nowrap; }
+        .p7h-buy-grid { display:grid; grid-template-columns:1fr 1fr; gap:5px; margin-top:6px; }
+        .p7h-buy-item { background:#111827; border:1px solid #1f2937; border-radius:5px; padding:5px 6px; min-width:0; }
+        .p7h-buy-top { display:flex; align-items:baseline; gap:4px; flex-wrap:wrap; }
+        .p7h-buy-top span { font-size:7.5px; color:#9ca3af; }
+        .p7h-buy-top b { font-size:9.5px; color:#93c5fd; }
+        .p7h-buy-top i { font-style:normal; font-size:6.5px; font-weight:800; border-radius:99px; padding:0 4px; margin-left:auto; line-height:1.5; border:1px solid #374151; }
+        .p7h-buy-top i.is-pre { color:#6ee7b7; border-color:#10b981; background:rgba(16,185,129,.1); }
+        .p7h-buy-top i.is-post { color:#fcd34d; border-color:#f59e0b; background:rgba(245,158,11,.1); }
+        .p7h-buy-top i.is-mixed { color:#93c5fd; border-color:#3b82f6; background:rgba(59,130,246,.1); }
+        .p7h-buy-track { position:relative; height:7px; margin-top:5px; background:#0f172a; border:1px solid #1f2937; border-radius:99px; overflow:hidden; }
+        .p7h-buy-band { position:absolute; top:0; bottom:0; background:rgba(16,185,129,.55); border-left:1px solid #6ee7b7; border-right:1px solid #6ee7b7; }
+        .p7h-buy-marker { position:absolute; top:-2px; bottom:-2px; width:1px; left:50%; background:#93c5fd; box-shadow:0 0 4px #3b82f6; }
+        .p7h-buy-scale { display:flex; justify-content:space-between; font-size:6.5px; color:#4b5563; margin-top:2px; }
+        .p7h-buy-meta { margin-top:3px; font-size:7.2px; color:#6b7280; line-height:1.35; }
+        .p7h-buy-read { margin-top:6px; font-size:8.5px; color:#cbd5e1; line-height:1.45; }
+        .p7h-buy-read b { color:#6ee7b7; }
+        .p7h-buy-estimate { grid-column:1/-1; border-color:#3b82f6; background:linear-gradient(180deg,rgba(59,130,246,.09),#111827); }
+        .p7h-buy-top i.is-est { color:#93c5fd; border-color:#3b82f6; background:rgba(59,130,246,.12); }
+        .p7h-buy-band-wide { background:rgba(59,130,246,.16); border-left:1px dashed #60a5fa; border-right:1px dashed #60a5fa; }
+        .p7h-buy-today { position:absolute; top:-2px; bottom:-2px; width:2px; background:#f59e0b; box-shadow:0 0 5px rgba(245,158,11,.9); }
+        .p7h-est-grid { display:grid; grid-template-columns:1fr 1fr; gap:5px; margin-top:5px; }
+        .p7h-est-grid > div { background:#0b0e14; border:1px solid #1f2937; border-radius:5px; padding:5px 6px; min-width:0; }
+        .p7h-est-grid span { display:block; font-size:7px; text-transform:uppercase; letter-spacing:.03em; color:#9ca3af; }
+        .p7h-est-grid b { display:block; font-size:9px; color:#e5e7eb; margin-top:2px; line-height:1.25; }
+        .p7h-est-grid small { display:block; font-size:7.2px; color:#6b7280; margin-top:1px; line-height:1.3; }
+        .p7h-est-note { margin-top:5px; font-size:8px; color:#93c5fd; line-height:1.45; }
+        .p7h-est-note b { color:#e5e7eb; }
+        .p7h-read { margin-top:7px; font-size:9px; color:#cbd5e1; line-height:1.5; }
+        .p7h-read b { color:#93c5fd; }
+        .p7h-note { margin-top:5px; font-size:8px; color:#6b7280; line-height:1.45; }
+        @media (max-width: 640px) {
+            .p7h-kpis { grid-template-columns:1fr; }
+            .p7h-buy-grid { grid-template-columns:1fr; }
+            .p7h-est-grid { grid-template-columns:1fr; }
+            .p7h-score { align-items:flex-start; text-align:left; }
+            .p7h-score strong { font-size:20px; }
+        }
+    `;
+    document.head.appendChild(style);
+})();
