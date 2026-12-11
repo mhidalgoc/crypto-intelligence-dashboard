@@ -38586,3 +38586,749 @@ window.CryptoSecurityEngine = (function initCryptoSecurityEngine() {
     `;
     document.head.appendChild(style);
 })();
+
+// ============================================================================
+// PANEL 07 · ROTACIÓN & RIESGO · MÓDULO 4
+// Radar de régimen de volatilidad: VIX / VIX3M (TradFi) vs. DVOL (BTC).
+// Se inserta debajo de los 3 módulos existentes sin modificarlos.
+// ============================================================================
+(function initPanel7VolatilityRadar() {
+    'use strict';
+
+    const PANE_ID = 'p7r-pane';
+    const CARD_ID = 'p7v-card';
+    const STYLE_ID = 'panel7-volatility-style';
+    const MANUAL_KEY = 'crypto_p7_vix_manual_v1';
+    const CACHE_MS = 5 * 60 * 1000;
+    const FETCH_TIMEOUT = 7000;
+
+    if (document.getElementById(CARD_ID)) return;
+    const pane = document.getElementById(PANE_ID);
+    if (!pane) return;
+
+    const REGIMES = {
+        freefall: {
+            icon: '🔴',
+            title: 'CAÍDA LIBRE (NO ATRAPAR CUCHILLO)',
+            color: '#ef4444',
+            action: 'Volatilidad en expansión vertical. El pánico aún no gira; evitar compras agresivas o apalancamiento hasta ver rechazo del pico.'
+        },
+        reversal: {
+            icon: '🟢',
+            title: 'GIRO DE PÁNICO (ZONA DCA ESCALONADO)',
+            color: '#10b981',
+            action: 'Señal de agotamiento del miedo. Activar compras escalonadas (DCA) sobre soportes 4H/1D; evitar all-in en una sola vela.'
+        },
+        wakeup: {
+            icon: '🟠',
+            title: 'DESPERTAR DE VOLATILIDAD (SALIDA DEFENSIVA)',
+            color: '#f59e0b',
+            action: 'El mercado sale de complacencia con estructura rota bajo MA50. Reducir exposición, proteger liquidez y respetar stops.'
+        },
+        complacency: {
+            icon: '🟡',
+            title: 'COMPLACENCIA ALCISTA (NO VENDER A CIEGAS — SUBIR STOPS)',
+            color: '#eab308',
+            action: 'VIX bajo NO es señal automática de venta; las mejores tendencias ocurren aquí. Mantener tendencia, subir trailing stops bajo mínimos crecientes y evitar sobreapalancamiento.'
+        },
+        neutral: {
+            icon: '⚪',
+            title: 'RÉGIMEN NEUTRO / OPERATIVA NORMAL',
+            color: '#9ca3af',
+            action: 'Sin extremos de volatilidad. Operar según estructura 4H/1D, volumen y rotación de capital.'
+        }
+    };
+
+    let radarCache = { at: 0, data: null };
+    let radarLoading = false;
+    let lastAuto = null;
+    let lastApplied = null;
+    let manual = readManual();
+
+    function finite(value) {
+        return Number.isFinite(value);
+    }
+
+    function num(value, digits = 1) {
+        if (!finite(value)) return '—';
+        return value.toLocaleString('es-ES', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    }
+
+    function fmtPrice(value) {
+        if (!finite(value)) return '—';
+        return `$${value.toLocaleString('es-ES', { maximumFractionDigits: 0, useGrouping: true })}`;
+    }
+
+    function setText(id, value) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = value;
+    }
+
+    function readManual() {
+        try {
+            const raw = window.localStorage.getItem(MANUAL_KEY);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            if (!parsed || !finite(Number(parsed.vix)) || Number(parsed.vix) <= 0) return null;
+            return {
+                vix: Number(parsed.vix),
+                peak: finite(Number(parsed.peak)) && Number(parsed.peak) > 0 ? Number(parsed.peak) : null,
+                vix3m: finite(Number(parsed.vix3m)) && Number(parsed.vix3m) > 0 ? Number(parsed.vix3m) : null
+            };
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function saveManual(value) {
+        try { window.localStorage.setItem(MANUAL_KEY, JSON.stringify(value)); } catch (error) { /* sin almacenamiento */ }
+    }
+
+    function removeManual() {
+        try { window.localStorage.removeItem(MANUAL_KEY); } catch (error) { /* sin almacenamiento */ }
+    }
+
+    async function fetchJson(url, timeoutMs = FETCH_TIMEOUT) {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            const response = await fetch(url, { signal: controller.signal, cache: 'no-store', credentials: 'omit' });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return await response.json();
+        } finally {
+            window.clearTimeout(timer);
+        }
+    }
+
+    async function fetchDeribit() {
+        const endMs = Date.now();
+        const startMs = endMs - 30 * 24 * 60 * 60 * 1000;
+        const url = `https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&start_timestamp=${startMs}&end_timestamp=${endMs}&resolution=1D`;
+        const json = await fetchJson(url);
+        const rows = json && json.result && Array.isArray(json.result.data) ? json.result.data : [];
+        const clean = rows.filter((row) => Array.isArray(row) && finite(Number(row[4])));
+        if (!clean.length) return null;
+        const last = clean[clean.length - 1];
+        const last5 = clean.slice(-5);
+        const highs = last5.map((row) => Number(row[2])).filter(finite);
+        const closes = last5.map((row) => Number(row[4])).filter(finite);
+        return {
+            dvolNow: Number(last[4]),
+            dvolPeak5d: highs.length ? Math.max(...highs) : Math.max(...closes),
+            dvolClose5d: clean.length >= 6 ? Number(clean[clean.length - 6][4]) : null
+        };
+    }
+
+    async function fetchBinance() {
+        const url = 'https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=205';
+        const rows = await fetchJson(url);
+        if (!Array.isArray(rows) || !rows.length) return null;
+        const closes = rows.map((row) => Number(row[4])).filter(finite);
+        if (!closes.length) return null;
+        const price = closes[closes.length - 1];
+        const ma50 = closes.length >= 50
+            ? closes.slice(-50).reduce((sum, value) => sum + value, 0) / 50
+            : null;
+        const ma200 = closes.length >= 200
+            ? closes.slice(-200).reduce((sum, value) => sum + value, 0) / 200
+            : null;
+        return {
+            btcPrice: price,
+            btcMA50: ma50,
+            btcMA200: ma200,
+            btcTrendBull: ma50 == null ? null : price > ma50
+        };
+    }
+
+    async function fetchYahooStats(symbol) {
+        const yahooUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1mo&interval=1d`;
+        const allOrigins = `https://api.allorigins.win/raw?url=${encodeURIComponent(yahooUrl)}`;
+        const proxies = [
+            allOrigins,
+            `https://corsproxy.io/?${encodeURIComponent(yahooUrl)}`,
+            `${allOrigins}&_=${Date.now()}`
+        ];
+        for (const url of proxies) {
+            try {
+                const json = await fetchJson(url);
+                const result = json && json.chart && json.chart.result ? json.chart.result[0] : null;
+                if (!result) continue;
+                const quote = result.indicators && result.indicators.quote ? result.indicators.quote[0] : null;
+                if (!quote) continue;
+                const closes = (quote.close || []).map(Number).filter(finite);
+                const highs = (quote.high || []).map(Number).filter(finite);
+                if (!closes.length) continue;
+                return {
+                    now: closes[closes.length - 1],
+                    prev: closes.length > 1 ? closes[closes.length - 2] : null,
+                    peak5: highs.length ? Math.max(...highs.slice(-5)) : Math.max(...closes.slice(-5)),
+                    min10: Math.min(...closes.slice(-10))
+                };
+            } catch (error) {
+                /* Probar el siguiente proxy. */
+            }
+        }
+        return null;
+    }
+
+    function finalize(data) {
+        const termRatio = finite(data.vixNow) && finite(data.vix3mNow) && data.vix3mNow > 0
+            ? data.vixNow / data.vix3mNow
+            : null;
+        const dvolChange5d = finite(data.dvolNow) && finite(data.dvolClose5d)
+            ? data.dvolNow - data.dvolClose5d
+            : null;
+        const dvolTurningDown = finite(data.dvolNow) && finite(data.dvolPeak5d)
+            && data.dvolPeak5d >= 65
+            && data.dvolNow <= data.dvolPeak5d * 0.92;
+        return { ...data, termRatio, dvolChange5d, dvolTurningDown };
+    }
+
+    function mergeManual(auto) {
+        const merged = { ...auto };
+        if (manual) {
+            merged.vixNow = manual.vix;
+            merged.vixManual = true;
+            if (finite(manual.peak)) merged.vixPeak5d = manual.peak;
+            if (finite(manual.vix3m)) merged.vix3mNow = manual.vix3m;
+        }
+        return finalize(merged);
+    }
+
+    function classify(data) {
+        const vixNow = data.vixNow;
+        const vixPeak5d = data.vixPeak5d;
+        const vixMin10d = data.vixMin10d;
+        const vixPrev = data.vixPrev;
+        const termRatio = data.termRatio;
+        const dvolNow = data.dvolNow;
+        const dvolPeak5d = data.dvolPeak5d;
+
+        if ((finite(vixNow) && finite(vixPeak5d) && vixNow >= 30 && vixNow >= vixPeak5d * 0.96)
+            || (finite(dvolNow) && finite(dvolPeak5d) && dvolNow >= 75 && dvolNow >= dvolPeak5d * 0.96)) {
+            return REGIMES.freefall;
+        }
+
+        if ((finite(vixNow) && finite(vixPeak5d) && vixPeak5d >= 28 && vixNow <= vixPeak5d * 0.92)
+            || (finite(termRatio) && termRatio >= 1.05 && finite(vixNow) && finite(vixPrev) && vixNow < vixPrev)
+            || data.dvolTurningDown) {
+            return REGIMES.reversal;
+        }
+
+        if (finite(vixNow) && finite(vixMin10d) && vixMin10d < 15.5 && vixNow >= 18 && data.btcTrendBull === false) {
+            return REGIMES.wakeup;
+        }
+
+        if (finite(vixNow) && vixNow < 15 && data.btcTrendBull === true) {
+            return REGIMES.complacency;
+        }
+
+        return REGIMES.neutral;
+    }
+
+    function setStatus(message, tone) {
+        const el = document.getElementById('p7v-status');
+        if (!el) return;
+        el.textContent = message;
+        el.className = 'p7v-status' + (tone ? ` is-${tone}` : '');
+    }
+
+    function setMarker(id, value, min, max) {
+        const marker = document.getElementById(id);
+        if (!marker) return;
+        if (!finite(value)) {
+            marker.hidden = true;
+            return;
+        }
+        const pct = Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100));
+        marker.style.left = `${pct}%`;
+        marker.hidden = false;
+    }
+
+    function render(data) {
+        lastApplied = data;
+        const regime = classify(data);
+        const time = new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+
+        setText('p7v-vix-now', num(data.vixNow));
+        setText('p7v-vix-peak', num(data.vixPeak5d));
+        setText('p7v-vix3m', num(data.vix3mNow));
+
+        const vixState = !finite(data.vixNow)
+            ? 'N/D'
+            : data.vixNow < 15 ? 'Complacencia (<15)'
+                : data.vixNow < 25 ? 'Normal (15–25)'
+                    : data.vixNow < 30 ? 'Estrés (25–30)'
+                        : 'Pánico (>30)';
+        setText('p7v-vix-state', vixState);
+        const vixColor = !finite(data.vixNow) ? '#9ca3af'
+            : data.vixNow < 15 ? '#6ee7b7'
+                : data.vixNow < 25 ? '#93c5fd'
+                    : data.vixNow < 30 ? '#fcd34d'
+                        : '#fca5a5';
+        const vixStateEl = document.getElementById('p7v-vix-state');
+        if (vixStateEl) vixStateEl.style.color = vixColor;
+        const vixNowEl = document.getElementById('p7v-vix-now');
+        if (vixNowEl) vixNowEl.style.color = vixColor;
+
+        let direction = '—';
+        let directionColor = '#9ca3af';
+        if (finite(data.vixNow) && finite(data.vixPrev)) {
+            if (data.vixNow > data.vixPrev) {
+                direction = '↑ Subiendo';
+                directionColor = '#fca5a5';
+            } else if (data.vixNow < data.vixPrev) {
+                direction = '↓ Girando';
+                directionColor = '#6ee7b7';
+            } else {
+                direction = '→ Estable';
+            }
+        } else if (data.vixManual) {
+            direction = '✏️ Manual';
+            directionColor = '#93c5fd';
+        }
+        const dirEl = document.getElementById('p7v-vix-dir');
+        if (dirEl) {
+            dirEl.textContent = direction;
+            dirEl.style.color = directionColor;
+        }
+
+        if (!finite(data.termRatio)) {
+            setText('p7v-term-ratio', '—');
+            setText('p7v-term-badge', 'N/D');
+            setText('p7v-term-state', 'VIX3M no disponible');
+        } else if (data.termRatio > 1.02) {
+            setText('p7v-term-ratio', num(data.termRatio, 2));
+            setText('p7v-term-badge', 'Backwardation');
+            setText('p7v-term-state', 'Estrés real / capitulación');
+        } else if (data.termRatio <= 1.00) {
+            setText('p7v-term-ratio', num(data.termRatio, 2));
+            setText('p7v-term-badge', 'Contango');
+            setText('p7v-term-state', 'Normal');
+        } else {
+            setText('p7v-term-ratio', num(data.termRatio, 2));
+            setText('p7v-term-badge', 'Neutral');
+            setText('p7v-term-state', 'Transición');
+        }
+        const termBadge = document.getElementById('p7v-term-badge');
+        if (termBadge) {
+            termBadge.style.color = !finite(data.termRatio) ? '#9ca3af'
+                : (data.termRatio > 1.02 ? '#fca5a5' : (data.termRatio <= 1 ? '#6ee7b7' : '#fcd34d'));
+            termBadge.style.borderColor = !finite(data.termRatio) ? '#374151'
+                : (data.termRatio > 1.02 ? '#ef4444' : (data.termRatio <= 1 ? '#10b981' : '#f59e0b'));
+        }
+        const termState = document.getElementById('p7v-term-state');
+        if (termState) {
+            termState.style.color = !finite(data.termRatio) ? '#6b7280'
+                : (data.termRatio > 1.02 ? '#fca5a5' : (data.termRatio <= 1 ? '#6ee7b7' : '#fcd34d'));
+        }
+        const termRatioEl = document.getElementById('p7v-term-ratio');
+        if (termRatioEl) {
+            termRatioEl.style.color = !finite(data.termRatio) ? '#e5e7eb'
+                : (data.termRatio > 1.02 ? '#fca5a5' : (data.termRatio <= 1 ? '#6ee7b7' : '#fcd34d'));
+        }
+
+        setText('p7v-dvol-now', num(data.dvolNow));
+        setText('p7v-dvol-peak', num(data.dvolPeak5d));
+        const dvolColor = !finite(data.dvolNow) ? '#e5e7eb'
+            : data.dvolNow < 50 ? '#6ee7b7'
+                : data.dvolNow < 65 ? '#93c5fd'
+                    : data.dvolNow < 75 ? '#fcd34d'
+                        : '#fca5a5';
+        const dvolNowEl = document.getElementById('p7v-dvol-now');
+        if (dvolNowEl) dvolNowEl.style.color = dvolColor;
+        setText('p7v-btc-price', fmtPrice(data.btcPrice));
+        const trendEl = document.getElementById('p7v-dvol-trend');
+        if (trendEl) {
+            trendEl.textContent = data.btcTrendBull === true ? 'Sobre MA50'
+                : data.btcTrendBull === false ? 'Bajo MA50'
+                    : 'MA50 N/D';
+            trendEl.style.color = data.btcTrendBull === true ? '#6ee7b7'
+                : data.btcTrendBull === false ? '#fca5a5'
+                    : '#9ca3af';
+        }
+        const dvolSub = document.getElementById('p7v-dvol-sub');
+        if (dvolSub) {
+            dvolSub.textContent = finite(data.dvolChange5d)
+                ? `5d ${data.dvolChange5d >= 0 ? '+' : '-'}${num(Math.abs(data.dvolChange5d))}`
+                : '5d —';
+            dvolSub.style.color = finite(data.dvolChange5d)
+                ? (data.dvolChange5d > 0 ? '#fca5a5' : '#6ee7b7')
+                : '#6b7280';
+        }
+
+        const verdictCard = document.getElementById('p7v-verdict');
+        const verdictTitle = document.getElementById('p7v-verdict-title');
+        const verdictAction = document.getElementById('p7v-verdict-action');
+        const verdictIcon = document.getElementById('p7v-verdict-icon');
+        if (verdictCard) {
+            verdictCard.style.borderColor = `${regime.color}88`;
+            verdictCard.style.background = `${regime.color}0d`;
+        }
+        if (verdictTitle) {
+            verdictTitle.textContent = `${regime.icon} ${regime.title}`;
+            verdictTitle.style.color = regime.color;
+        }
+        if (verdictAction) verdictAction.textContent = regime.action;
+        if (verdictIcon) {
+            verdictIcon.textContent = regime.icon;
+            verdictIcon.style.color = regime.color;
+        }
+
+        setMarker('p7v-vix-now-marker', data.vixNow, 10, 60);
+        setMarker('p7v-vix-peak-marker', data.vixPeak5d, 10, 60);
+        setMarker('p7v-dvol-now-marker', data.dvolNow, 30, 100);
+        setMarker('p7v-dvol-peak-marker', data.dvolPeak5d, 30, 100);
+        setText('p7v-vix-gauge-vals', `Actual ${num(data.vixNow)} · Pico 5d ${num(data.vixPeak5d)}`);
+        setText('p7v-dvol-gauge-vals', `Actual ${num(data.dvolNow)} · Pico 5d ${num(data.dvolPeak5d)}`);
+
+        const missing = [];
+        if (!finite(data.vix3mNow)) missing.push('VIX3M');
+        if (!finite(data.dvolNow)) missing.push('DVOL');
+        const missingText = missing.length ? ` · ${missing.join(' y ')} no disponible` : '';
+        if (data.vixManual) {
+            setStatus(`✅ VIX manual aplicado · ${time}${missingText}`, missing.length ? 'warn' : 'ok');
+        } else if (finite(data.vixNow)) {
+            setStatus(`✅ Datos actualizados ${time}${missingText}`, missing.length ? 'warn' : 'ok');
+        } else if (finite(data.dvolNow)) {
+            setStatus(`⚠️ VIX automático no disponible. Usa «✏️ Override VIX» para introducirlo. DVOL sí cargado.`, 'warn');
+        } else {
+            setStatus('⚠️ No se pudieron cargar VIX ni DVOL. Revisa la conexión o usa «✏️ Override VIX».', 'warn');
+        }
+    }
+
+    function renderLoading() {
+        ['p7v-vix-now', 'p7v-vix-peak', 'p7v-vix3m', 'p7v-dvol-now', 'p7v-dvol-peak', 'p7v-vix-gauge-vals', 'p7v-dvol-gauge-vals'].forEach((id) => setText(id, '…'));
+        setText('p7v-vix-state', 'Consultando…');
+        setText('p7v-vix-dir', '—');
+        setText('p7v-term-ratio', '…');
+        setText('p7v-term-badge', '…');
+        setText('p7v-term-state', 'Leyendo VIX y VIX3M…');
+        setText('p7v-btc-price', '…');
+        setText('p7v-dvol-trend', '…');
+        setText('p7v-dvol-sub', '5d …');
+        setText('p7v-verdict-title', '⏳ Calculando régimen…');
+        setText('p7v-verdict-action', 'Consultando volatilidad TradFi y cripto.');
+        const verdictCard = document.getElementById('p7v-verdict');
+        if (verdictCard) {
+            verdictCard.style.borderColor = '#374151';
+            verdictCard.style.background = '#0b0e14';
+        }
+        setStatus('Consultando Deribit, Binance y Yahoo…', '');
+    }
+
+    async function loadRadar(force) {
+        if (radarLoading) return;
+        if (!force && radarCache.data && (Date.now() - radarCache.at) < CACHE_MS) {
+            render(radarCache.data);
+            return;
+        }
+        radarLoading = true;
+        renderLoading();
+        try {
+            const results = await Promise.allSettled([
+                fetchDeribit(),
+                fetchBinance(),
+                fetchYahooStats('^VIX'),
+                fetchYahooStats('^VIX3M')
+            ]);
+            const deribit = results[0].status === 'fulfilled' ? results[0].value : null;
+            const binance = results[1].status === 'fulfilled' ? results[1].value : null;
+            const vix = results[2].status === 'fulfilled' ? results[2].value : null;
+            const vix3m = results[3].status === 'fulfilled' ? results[3].value : null;
+
+            const auto = finalize({
+                vixNow: vix ? vix.now : null,
+                vixPrev: vix ? vix.prev : null,
+                vixPeak5d: vix ? vix.peak5 : null,
+                vixMin10d: vix ? vix.min10 : null,
+                vix3mNow: vix3m ? vix3m.now : null,
+                dvolNow: deribit ? deribit.dvolNow : null,
+                dvolPeak5d: deribit ? deribit.dvolPeak5d : null,
+                dvolClose5d: deribit ? deribit.dvolClose5d : null,
+                btcPrice: binance ? binance.btcPrice : null,
+                btcMA50: binance ? binance.btcMA50 : null,
+                btcMA200: binance ? binance.btcMA200 : null,
+                btcTrendBull: binance ? binance.btcTrendBull : null,
+                vixAuto: Boolean(vix),
+                dvolAuto: Boolean(deribit),
+                btcAuto: Boolean(binance)
+            });
+            lastAuto = auto;
+            const merged = mergeManual(auto);
+            radarCache = { at: Date.now(), data: merged };
+            render(merged);
+        } catch (error) {
+            setStatus('⚠️ Error inesperado al calcular el régimen. Usa 🔄 Actualizar o el override manual.', 'warn');
+        } finally {
+            radarLoading = false;
+        }
+    }
+
+    function openManualPanel() {
+        const panel = document.getElementById('p7v-manual');
+        if (!panel) return;
+        const willShow = panel.hidden;
+        panel.hidden = !willShow;
+        if (!willShow) return;
+        const data = lastApplied || {};
+        const vixInput = document.getElementById('p7v-manual-vix');
+        const peakInput = document.getElementById('p7v-manual-peak');
+        const vix3mInput = document.getElementById('p7v-manual-vix3m');
+        if (vixInput) vixInput.value = finite(data.vixNow) ? String(Number(data.vixNow.toFixed(2))) : '';
+        if (peakInput) peakInput.value = finite(data.vixPeak5d) ? String(Number(data.vixPeak5d.toFixed(2))) : '';
+        if (vix3mInput) vix3mInput.value = finite(data.vix3mNow) ? String(Number(data.vix3mNow.toFixed(2))) : '';
+        const message = document.getElementById('p7v-manual-msg');
+        if (message) message.textContent = '';
+    }
+
+    function applyManual() {
+        const vixInput = document.getElementById('p7v-manual-vix');
+        const peakInput = document.getElementById('p7v-manual-peak');
+        const vix3mInput = document.getElementById('p7v-manual-vix3m');
+        const message = document.getElementById('p7v-manual-msg');
+        const vix = Number(vixInput ? vixInput.value : NaN);
+        const peak = peakInput && peakInput.value.trim() ? Number(peakInput.value) : null;
+        const vix3m = vix3mInput && vix3mInput.value.trim() ? Number(vix3mInput.value) : null;
+
+        if (!finite(vix) || vix <= 0) {
+            if (message) message.textContent = 'Introduce un VIX válido mayor que 0.';
+            return;
+        }
+        if (peak != null && (!finite(peak) || peak <= 0)) {
+            if (message) message.textContent = 'El pico 5d debe ser un número mayor que 0.';
+            return;
+        }
+        if (vix3m != null && (!finite(vix3m) || vix3m <= 0)) {
+            if (message) message.textContent = 'VIX3M debe ser un número mayor que 0.';
+            return;
+        }
+
+        manual = { vix, peak, vix3m };
+        saveManual(manual);
+        const panel = document.getElementById('p7v-manual');
+        if (panel) panel.hidden = true;
+        if (lastAuto) {
+            const merged = mergeManual(lastAuto);
+            radarCache = { at: Date.now(), data: merged };
+            render(merged);
+        } else {
+            loadRadar(true);
+        }
+    }
+
+    function clearManual() {
+        manual = null;
+        removeManual();
+        const panel = document.getElementById('p7v-manual');
+        if (panel) panel.hidden = true;
+        ['p7v-manual-vix', 'p7v-manual-peak', 'p7v-manual-vix3m'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) el.value = '';
+        });
+        const message = document.getElementById('p7v-manual-msg');
+        if (message) message.textContent = 'Override manual eliminado.';
+        if (lastAuto) {
+            const merged = mergeManual(lastAuto);
+            radarCache = { at: Date.now(), data: merged };
+            render(merged);
+        } else {
+            loadRadar(true);
+        }
+    }
+
+    const card = document.createElement('section');
+    card.id = CARD_ID;
+    card.className = 'p7v-card';
+    card.innerHTML = `
+        <div class="p7v-head">
+            <div class="p7v-main">
+                <div class="p7v-eyebrow">⚡ Módulo 4 · Volatilidad</div>
+                <div class="p7v-title">Radar de Volatilidad (VIX vs. DVOL)</div>
+                <div class="p7v-sub">TradFi + cripto en vivo · 5 regímenes reales, no el meme de “VIX &gt;30 compra / &lt;15 vende”.</div>
+            </div>
+            <div class="p7v-actions">
+                <button type="button" id="p7v-refresh">🔄 Actualizar</button>
+                <button type="button" id="p7v-manual-toggle">✏️ Override VIX</button>
+            </div>
+        </div>
+
+        <div id="p7v-manual" class="p7v-manual" hidden>
+            <div class="p7v-manual-head">
+                <strong>Override manual del VIX</strong>
+                <span>Se guarda en este navegador · útil si el proxy falla</span>
+            </div>
+            <div class="p7v-manual-grid">
+                <label>VIX <input id="p7v-manual-vix" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Ej. 22.5" /></label>
+                <label>VIX Pico 5d <input id="p7v-manual-peak" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Ej. 28.0" /></label>
+                <label>VIX3M <input id="p7v-manual-vix3m" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Ej. 24.0" /></label>
+            </div>
+            <div class="p7v-manual-actions">
+                <button type="button" id="p7v-manual-apply">Aplicar override</button>
+                <button type="button" id="p7v-manual-clear">Limpiar</button>
+                <a href="https://www.tradingview.com/symbols/TVC-VIX/" target="_blank" rel="noopener noreferrer">Ver VIX en TradingView ↗</a>
+            </div>
+            <div id="p7v-manual-msg" class="p7v-manual-msg"></div>
+        </div>
+
+        <div id="p7v-status" class="p7v-status">Abre esta pestaña para cargar VIX, VIX3M y DVOL.</div>
+
+        <div class="p7v-kpis">
+            <div class="p7v-kpi">
+                <div class="p7v-kpi-head"><span>VIX (TradFi)</span><b id="p7v-vix-dir">—</b></div>
+                <strong id="p7v-vix-now">—</strong>
+                <div id="p7v-vix-state" class="p7v-state">—</div>
+                <small>Pico 5d <b id="p7v-vix-peak">—</b></small>
+            </div>
+            <div class="p7v-kpi">
+                <div class="p7v-kpi-head"><span>Estructura VIX / VIX3M</span><b id="p7v-term-badge" class="p7v-badge">—</b></div>
+                <strong id="p7v-term-ratio">—</strong>
+                <div id="p7v-term-state" class="p7v-state">—</div>
+                <small>VIX3M <b id="p7v-vix3m">—</b></small>
+            </div>
+            <div class="p7v-kpi">
+                <div class="p7v-kpi-head"><span>BTC DVOL (Deribit)</span><b id="p7v-dvol-sub">5d —</b></div>
+                <strong id="p7v-dvol-now">—</strong>
+                <div class="p7v-state">Pico 5d <b id="p7v-dvol-peak">—</b></div>
+                <small><b id="p7v-btc-price">—</b> · <b id="p7v-dvol-trend">—</b></small>
+            </div>
+            <div class="p7v-kpi p7v-verdict" id="p7v-verdict">
+                <div class="p7v-kpi-head"><span>Veredicto operativo</span><b id="p7v-verdict-icon">—</b></div>
+                <strong id="p7v-verdict-title">⏳ Calculando régimen…</strong>
+                <p id="p7v-verdict-action">Abriendo la pestaña se cargan los datos en vivo.</p>
+            </div>
+        </div>
+
+        <div class="p7v-gauges">
+            <div class="p7v-gauge">
+                <div class="p7v-gauge-head"><span>VIX · TradFi</span><b id="p7v-vix-gauge-vals">—</b></div>
+                <div class="p7v-gauge-track" aria-label="Escala de VIX de 10 a 60">
+                    <i class="p7v-zone" style="flex:0 0 10%;background:rgba(16,185,129,.35);"></i>
+                    <i class="p7v-zone" style="flex:0 0 20%;background:rgba(59,130,246,.35);"></i>
+                    <i class="p7v-zone" style="flex:0 0 10%;background:rgba(245,158,11,.4);"></i>
+                    <i class="p7v-zone" style="flex:0 0 60%;background:rgba(239,68,68,.4);"></i>
+                    <i id="p7v-vix-peak-marker" class="p7v-marker is-peak" hidden></i>
+                    <i id="p7v-vix-now-marker" class="p7v-marker is-now" hidden></i>
+                </div>
+                <div class="p7v-scale">
+                    <span style="left:0%;transform:none;">10</span>
+                    <span style="left:10%;">15</span>
+                    <span style="left:30%;">25</span>
+                    <span style="left:40%;">30</span>
+                    <span style="left:100%;transform:translateX(-100%);">60</span>
+                </div>
+            </div>
+            <div class="p7v-gauge">
+                <div class="p7v-gauge-head"><span>BTC DVOL · Deribit</span><b id="p7v-dvol-gauge-vals">—</b></div>
+                <div class="p7v-gauge-track" aria-label="Escala de DVOL de 30 a 100">
+                    <i class="p7v-zone" style="flex:0 0 28.57%;background:rgba(16,185,129,.35);"></i>
+                    <i class="p7v-zone" style="flex:0 0 21.43%;background:rgba(59,130,246,.35);"></i>
+                    <i class="p7v-zone" style="flex:0 0 14.29%;background:rgba(245,158,11,.4);"></i>
+                    <i class="p7v-zone" style="flex:0 0 35.71%;background:rgba(239,68,68,.4);"></i>
+                    <i id="p7v-dvol-peak-marker" class="p7v-marker is-peak" hidden></i>
+                    <i id="p7v-dvol-now-marker" class="p7v-marker is-now" hidden></i>
+                </div>
+                <div class="p7v-scale">
+                    <span style="left:0%;transform:none;">30</span>
+                    <span style="left:28.57%;">50</span>
+                    <span style="left:50%;">65</span>
+                    <span style="left:64.29%;">75</span>
+                    <span style="left:100%;transform:translateX(-100%);">100</span>
+                </div>
+            </div>
+        </div>
+
+        <details class="p7v-note">
+            <summary>ℹ️ Por qué falla el “VIX &gt;30 compra / &lt;15 vende”</summary>
+            <ul>
+                <li>El VIX alto no es una compra por sí solo: hay que esperar que el pico de 5 días empiece a girar a la baja y que el precio rechace el mínimo.</li>
+                <li>La estructura VIX/VIX3M importa: backwardation por encima de 1.02 señala estrés real; contango normal no es una señal de pánico.</li>
+                <li>VIX bajo no es venta automática: las tendencias sanas viven con volatilidad baja. Sube trailing stops en vez de vender a ciegas.</li>
+            </ul>
+        </details>
+    `;
+
+    const foot = pane.querySelector('.p7r-foot');
+    if (foot) foot.insertAdjacentElement('beforebegin', card);
+    else pane.appendChild(card);
+
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        .p7v-card { background:#111827; border:1px solid #1f2937; border-left:3px solid #f59e0b; border-radius:10px; padding:10px 12px; margin-top:8px; margin-bottom:10px; }
+        .p7v-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; }
+        .p7v-main { min-width:220px; flex:1; }
+        .p7v-eyebrow { font-size:8.5px; text-transform:uppercase; letter-spacing:.06em; color:#f59e0b; font-weight:800; }
+        .p7v-title { font-size:15px; font-weight:800; color:#e5e7eb; margin-top:2px; line-height:1.2; }
+        .p7v-sub { font-size:9.5px; color:#9ca3af; margin-top:2px; line-height:1.4; }
+        .p7v-actions { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+        .p7v-actions button { background:#151924; border:1px solid #374151; color:#d1d5db; border-radius:5px; padding:4px 8px; font-size:8.5px; font-weight:700; cursor:pointer; }
+        .p7v-actions button:hover { border-color:#f59e0b; color:#fcd34d; }
+        .p7v-manual { background:#0b0e14; border:1px solid #3b82f6; border-radius:7px; padding:8px; margin:8px 0; }
+        .p7v-manual-head { display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; align-items:baseline; }
+        .p7v-manual-head strong { font-size:9.5px; color:#93c5fd; }
+        .p7v-manual-head span { font-size:8px; color:#6b7280; }
+        .p7v-manual-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin-top:6px; }
+        .p7v-manual-grid label { display:flex; flex-direction:column; gap:2px; font-size:8px; color:#9ca3af; }
+        .p7v-manual-grid input { width:100%; box-sizing:border-box; background:#111827; border:1px solid #374151; color:#fff; border-radius:5px; padding:5px 6px; font-size:11px; }
+        .p7v-manual-actions { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-top:6px; }
+        .p7v-manual-actions button { background:#151924; border:1px solid #374151; color:#d1d5db; border-radius:5px; padding:3px 7px; font-size:8.5px; font-weight:700; cursor:pointer; }
+        .p7v-manual-actions button:hover { border-color:#3b82f6; color:#93c5fd; }
+        .p7v-manual-actions a { font-size:8.5px; color:#60a5fa; font-weight:700; text-decoration:none; }
+        .p7v-manual-actions a:hover { text-decoration:underline; }
+        .p7v-manual-msg { margin-top:5px; font-size:8px; color:#fca5a5; min-height:11px; }
+        .p7v-status { font-size:9px; color:#9ca3af; line-height:1.4; margin:7px 0; }
+        .p7v-status.is-ok { color:#6ee7b7; }
+        .p7v-status.is-warn { color:#fcd34d; }
+        .p7v-kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:6px; margin-bottom:8px; }
+        .p7v-kpi { background:#0b0e14; border:1px solid #1f2937; border-radius:6px; padding:7px 8px; min-width:0; }
+        .p7v-kpi-head { display:flex; justify-content:space-between; align-items:center; gap:6px; }
+        .p7v-kpi-head span { font-size:7.5px; text-transform:uppercase; letter-spacing:.04em; color:#9ca3af; }
+        .p7v-kpi-head b { font-size:8.5px; }
+        .p7v-kpi strong { display:block; font-size:21px; line-height:1.1; color:#fff; margin-top:3px; }
+        .p7v-state { font-size:8.5px; color:#9ca3af; line-height:1.3; margin-top:2px; }
+        .p7v-state b { color:#e5e7eb; }
+        .p7v-kpi small { display:block; font-size:7.5px; color:#6b7280; margin-top:2px; line-height:1.3; }
+        .p7v-kpi small b { color:#cbd5e1; }
+        .p7v-badge { border:1px solid #374151; border-radius:99px; padding:0 5px; line-height:1.5; white-space:nowrap; }
+        .p7v-verdict { border-color:#374151; }
+        .p7v-verdict strong { display:block; font-size:11px; font-weight:800; margin-top:4px; line-height:1.25; }
+        .p7v-verdict p { margin:4px 0 0; font-size:8.5px; color:#cbd5e1; line-height:1.45; }
+        #p7v-verdict-icon { font-size:14px; border:1px solid #374151; border-radius:99px; padding:0 5px; }
+        .p7v-gauges { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:8px; }
+        .p7v-gauge { background:#0b0e14; border:1px solid #1f2937; border-radius:6px; padding:7px 8px; min-width:0; }
+        .p7v-gauge-head { display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; font-size:8.5px; color:#9ca3af; }
+        .p7v-gauge-head b { color:#e5e7eb; font-size:8px; font-weight:600; }
+        .p7v-gauge-track { position:relative; display:flex; height:12px; margin-top:6px; border:1px solid #1f2937; border-radius:99px; overflow:hidden; background:#0b0e14; }
+        .p7v-zone { display:block; height:100%; }
+        .p7v-marker { position:absolute; top:-4px; bottom:-4px; width:3px; border-radius:99px; }
+        .p7v-marker.is-now { background:#fff; box-shadow:0 0 8px rgba(255,255,255,.85); }
+        .p7v-marker.is-peak { width:0; border-left:2px dashed rgba(255,255,255,.7); background:transparent; }
+        .p7v-scale { position:relative; height:12px; margin-top:2px; font-size:7px; color:#6b7280; }
+        .p7v-scale span { position:absolute; transform:translateX(-50%); }
+        .p7v-note { background:#0b0e14; border:1px solid #1f2937; border-radius:7px; padding:7px 9px; }
+        .p7v-note summary { cursor:pointer; color:#f59e0b; font-size:9.5px; font-weight:700; list-style:none; }
+        .p7v-note summary::-webkit-details-marker { display:none; }
+        .p7v-note summary::before { content:'▸ '; }
+        .p7v-note[open] summary::before { content:'▾ '; }
+        .p7v-note ul { margin:6px 0 0 16px; padding:0; font-size:8.5px; color:#cbd5e1; line-height:1.5; }
+        .p7v-note li { margin-bottom:3px; }
+        @media (max-width: 760px) {
+            .p7v-gauges { grid-template-columns:1fr; }
+            .p7v-manual-grid { grid-template-columns:1fr; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    document.getElementById('p7v-refresh').addEventListener('click', () => loadRadar(true));
+    document.getElementById('p7v-manual-toggle').addEventListener('click', openManualPanel);
+    document.getElementById('p7v-manual-apply').addEventListener('click', applyManual);
+    document.getElementById('p7v-manual-clear').addEventListener('click', clearManual);
+
+    const tab = document.getElementById('p7r-tab');
+    if (tab) tab.addEventListener('click', () => loadRadar(false));
+
+    if (pane.style.display === 'block') {
+        window.setTimeout(() => loadRadar(false), 120);
+    }
+})();
