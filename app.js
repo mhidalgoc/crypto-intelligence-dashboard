@@ -38740,6 +38740,84 @@ window.CryptoSecurityEngine = (function initCryptoSecurityEngine() {
         };
     }
 
+    async function fetchCnbcVixPair() {
+        const quoteUrl = 'https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols='
+            + encodeURIComponent('.VIX|.VIX3M')
+            + '&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json';
+        const chartUrl = 'https://ts-api.cnbc.com/harmony/app/charts/3M.json?symbol=.VIX&interval=1D';
+        try {
+            const [quoteJson, chartJson] = await Promise.all([
+                fetchJson(quoteUrl).catch(() => null),
+                fetchJson(chartUrl).catch(() => null)
+            ]);
+
+            const quoteRoot = quoteJson && quoteJson.FormattedQuoteResult ? quoteJson.FormattedQuoteResult.FormattedQuote : null;
+            const quotes = Array.isArray(quoteRoot) ? quoteRoot : (quoteRoot ? [quoteRoot] : []);
+            const vixQuote = quotes.find((item) => item && item.symbol === '.VIX');
+            const vix3mQuote = quotes.find((item) => item && item.symbol === '.VIX3M');
+
+            const rawBars = chartJson && chartJson.barData && Array.isArray(chartJson.barData.priceBars)
+                ? chartJson.barData.priceBars
+                : [];
+            const bars = rawBars.map((bar) => ({
+                close: Number(bar.close),
+                high: Number(bar.high),
+                time: Number(bar.tradeTimeinMills) || Number(bar.tradeTime) || 0
+            })).filter((bar) => finite(bar.close)).sort((a, b) => a.time - b.time);
+
+            const last = bars.length ? bars[bars.length - 1] : null;
+            const prev = bars.length > 1 ? bars[bars.length - 2] : null;
+            const last5 = bars.slice(-5);
+            const highs = last5.map((bar) => bar.high).filter(finite);
+            const quoteHigh = Number(vixQuote && vixQuote.high);
+            const peakCandidates = [...highs];
+            if (finite(quoteHigh)) peakCandidates.push(quoteHigh);
+            const vixNow = Number(vixQuote && vixQuote.last);
+            const vixPrev = Number(vixQuote && vixQuote.previous_day_closing);
+
+            const vix = {
+                now: finite(vixNow) ? vixNow : (last ? last.close : null),
+                prev: finite(vixPrev) ? vixPrev : (prev ? prev.close : null),
+                peak5: peakCandidates.length ? Math.max(...peakCandidates) : (last ? last.close : null),
+                min10: bars.length >= 10 ? Math.min(...bars.slice(-10).map((bar) => bar.close)) : null
+            };
+            let vix3mNow = Number(vix3mQuote && vix3mQuote.last);
+            if (!finite(vix3mNow)) {
+                try {
+                    const chart3m = await fetchJson('https://ts-api.cnbc.com/harmony/app/charts/3M.json?symbol=.VIX3M&interval=1D');
+                    const raw3m = chart3m && chart3m.barData && Array.isArray(chart3m.barData.priceBars)
+                        ? chart3m.barData.priceBars
+                        : [];
+                    const bars3m = raw3m.map((bar) => ({
+                        close: Number(bar.close),
+                        time: Number(bar.tradeTimeinMills) || Number(bar.tradeTime) || 0
+                    })).filter((bar) => finite(bar.close)).sort((a, b) => a.time - b.time);
+                    if (bars3m.length) vix3mNow = bars3m[bars3m.length - 1].close;
+                } catch (error) {
+                    vix3mNow = null;
+                }
+            }
+
+            if (!finite(vix.now)) return null;
+            return {
+                vix,
+                vix3m: { now: finite(vix3mNow) ? vix3mNow : null }
+            };
+        } catch (error) {
+            return null;
+        }
+    }
+
+    async function fetchVixPair() {
+        const cnbc = await fetchCnbcVixPair();
+        if (cnbc && finite(cnbc.vix.now)) return cnbc;
+        const [vix, vix3m] = await Promise.all([
+            fetchYahooStats('^VIX'),
+            fetchYahooStats('^VIX3M')
+        ]);
+        return { vix: vix || null, vix3m: vix3m || null };
+    }
+
     async function fetchYahooStats(symbol) {
         const yahooUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1mo&interval=1d`;
         const allOrigins = `https://api.allorigins.win/raw?url=${encodeURIComponent(yahooUrl)}`;
@@ -39029,13 +39107,13 @@ window.CryptoSecurityEngine = (function initCryptoSecurityEngine() {
             const results = await Promise.allSettled([
                 fetchDeribit(),
                 fetchBinance(),
-                fetchYahooStats('^VIX'),
-                fetchYahooStats('^VIX3M')
+                fetchVixPair()
             ]);
             const deribit = results[0].status === 'fulfilled' ? results[0].value : null;
             const binance = results[1].status === 'fulfilled' ? results[1].value : null;
-            const vix = results[2].status === 'fulfilled' ? results[2].value : null;
-            const vix3m = results[3].status === 'fulfilled' ? results[3].value : null;
+            const vixPair = results[2].status === 'fulfilled' ? results[2].value : null;
+            const vix = vixPair ? vixPair.vix : null;
+            const vix3m = vixPair ? vixPair.vix3m : null;
 
             const auto = finalize({
                 vixNow: vix ? vix.now : null,
