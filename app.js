@@ -39410,3 +39410,670 @@ window.CryptoSecurityEngine = (function initCryptoSecurityEngine() {
         window.setTimeout(() => loadRadar(false), 120);
     }
 })();
+
+// ============================================================================
+// PANEL 07 · PESTAÑA BENNER · MONITOR FED & FOMC VS. BITCOIN
+// Configuración macro persistente en localStorage, sin claves ni backend.
+// Se inserta debajo del contenido de Benner sin modificar el gráfico ni el radar.
+// ============================================================================
+(function initPanel7FedMonitor() {
+    'use strict';
+
+    const PANE_ID = 'p7b-pane';
+    const CARD_ID = 'p7f-card';
+    const STYLE_ID = 'panel7-fed-style';
+    const KEY = 'crypto_p7_fed_regime_v1';
+    const PRICE_MS = 5 * 60 * 1000;
+    const PRICE_TIMEOUT = 7000;
+
+    if (document.getElementById(CARD_ID)) return;
+    const pane = document.getElementById(PANE_ID);
+    if (!pane) return;
+
+    const DEFAULT_STATE = {
+        regime: 'hiking',
+        rateRange: '4.00% - 4.25%',
+        consecutiveMoves: 2,
+        lastDecisionDate: '2026-12-09',
+        lastDecisionNote: 'Subida +25 bps (posibles ajustes adicionales en 2027)',
+        nextFomcDate: '2027-01-27T19:00:00Z',
+        btcAthRef: 126198
+    };
+
+    const REGIMES = {
+        hiking: { label: 'Hiking', icon: '🔺', badge: 'HIKING', color: '#ef4444', desc: 'Subiendo tasas' },
+        cutting: { label: 'Cutting', icon: '🔻', badge: 'CUTTING', color: '#10b981', desc: 'Bajando tasas' },
+        pause: { label: 'Pausa', icon: '⏸️', badge: 'PAUSA', color: '#f59e0b', desc: 'Hold / sin cambios' },
+        qt: { label: 'QT', icon: '🧲', badge: 'QT', color: '#ef4444', desc: 'Drenaje de liquidez' },
+        qe: { label: 'QE', icon: '💧', badge: 'QE', color: '#10b981', desc: 'Inyección de liquidez' }
+    };
+
+    const MESES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+    const num1 = new Intl.NumberFormat('es-ES', { minimumFractionDigits: 1, maximumFractionDigits: 1, useGrouping: true });
+    const moneyFmt = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 0, useGrouping: true });
+
+    let state = { ...DEFAULT_STATE };
+    let savedOnLoad = false;
+    let storageError = false;
+    let btcPrice = null;
+    let priceAt = 0;
+    let priceAttemptAt = 0;
+    let priceLoading = false;
+    let ticker = null;
+
+    function finite(value) {
+        return Number.isFinite(value);
+    }
+
+    function setText(id, value) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = value;
+    }
+
+    function fmtDate(iso) {
+        const parts = String(iso || '').split('-').map(Number);
+        if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return '—';
+        return `${parts[2]} ${MESES[parts[1] - 1]} ${parts[0]}`;
+    }
+
+    function fmtDateTimeUtc(iso) {
+        const date = new Date(iso);
+        if (Number.isNaN(date.getTime())) return '—';
+        return `${date.getUTCDate()} ${MESES[date.getUTCMonth()]} ${date.getUTCFullYear()} · ${String(date.getUTCHours()).padStart(2, '0')}:${String(date.getUTCMinutes()).padStart(2, '0')} UTC`;
+    }
+
+    function fmtMoney(value) {
+        return finite(value) ? `$${moneyFmt.format(value)}` : '—';
+    }
+
+    function toLocalInput(iso) {
+        const date = new Date(iso);
+        if (Number.isNaN(date.getTime())) return '';
+        const pad = (value) => String(value).padStart(2, '0');
+        return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    }
+
+    function isDateOnly(value) {
+        return /^\d{4}-\d{2}-\d{2}$/.test(String(value || '')) && !Number.isNaN(new Date(`${value}T00:00:00Z`).getTime());
+    }
+
+    function isValidDateTime(value) {
+        return Boolean(value) && !Number.isNaN(new Date(value).getTime());
+    }
+
+    function sanitize(input) {
+        const out = { ...DEFAULT_STATE, ...(input && typeof input === 'object' ? input : {}) };
+        if (!REGIMES[out.regime]) out.regime = DEFAULT_STATE.regime;
+        out.rateRange = String(out.rateRange == null ? '' : out.rateRange).slice(0, 40) || DEFAULT_STATE.rateRange;
+        out.consecutiveMoves = Math.max(0, Math.min(99, Math.round(Number(out.consecutiveMoves) || 0)));
+        out.lastDecisionDate = isDateOnly(out.lastDecisionDate) ? out.lastDecisionDate : DEFAULT_STATE.lastDecisionDate;
+        out.lastDecisionNote = typeof out.lastDecisionNote === 'string' ? out.lastDecisionNote.slice(0, 180) : DEFAULT_STATE.lastDecisionNote;
+        out.nextFomcDate = isValidDateTime(out.nextFomcDate) ? String(out.nextFomcDate) : DEFAULT_STATE.nextFomcDate;
+        out.btcAthRef = finite(Number(out.btcAthRef)) && Number(out.btcAthRef) > 0 ? Number(out.btcAthRef) : DEFAULT_STATE.btcAthRef;
+        return out;
+    }
+
+    function readState() {
+        try {
+            const raw = window.localStorage.getItem(KEY);
+            if (!raw) return { state: { ...DEFAULT_STATE }, saved: false, error: false };
+            const parsed = JSON.parse(raw);
+            return { state: sanitize(parsed), saved: true, error: false };
+        } catch (error) {
+            return { state: { ...DEFAULT_STATE }, saved: false, error: true };
+        }
+    }
+
+    function saveState() {
+        try {
+            window.localStorage.setItem(KEY, JSON.stringify(state));
+            return true;
+        } catch (error) {
+            return false;
+        }
+    }
+
+    function setStatus(message, tone) {
+        const el = document.getElementById('p7f-status');
+        if (!el) return;
+        el.textContent = message;
+        el.className = 'p7f-status' + (tone ? ` is-${tone}` : '');
+    }
+
+    function getFomcInfo() {
+        const next = new Date(state.nextFomcDate);
+        if (Number.isNaN(next.getTime())) {
+            return { daysText: '—', dateText: 'Fecha inválida', badge: 'Revisar', tone: 'red', diffMs: null };
+        }
+        const diffMs = next.getTime() - Date.now();
+        if (diffMs <= 0) {
+            return { daysText: '0 d', dateText: fmtDateTimeUtc(state.nextFomcDate), badge: 'Revisar', tone: 'red', diffMs };
+        }
+        const hours = diffMs / 3600000;
+        const daysText = hours <= 24 ? `${Math.max(1, Math.ceil(hours))} h` : `${Math.ceil(diffMs / 86400000)} días`;
+        let badge = 'Programado';
+        let tone = 'blue';
+        if (hours <= 24) {
+            badge = 'Inminente';
+            tone = 'red';
+        } else if (hours <= 168) {
+            badge = '≤7 días';
+            tone = 'amber';
+        }
+        return { daysText, dateText: fmtDateTimeUtc(state.nextFomcDate), badge, tone, diffMs };
+    }
+
+    function getStance(drawdown) {
+        const easing = state.regime === 'cutting' || state.regime === 'qe';
+        const restrictive = state.regime === 'hiking' || state.regime === 'qt';
+
+        if (!finite(drawdown)) {
+            return {
+                icon: '⚪',
+                title: 'Sin precio BTC en vivo',
+                color: '#9ca3af',
+                action: 'Pulsa «🔄 BTC» para cargar el precio y calcular el drawdown frente al ATH de referencia.'
+            };
+        }
+        if (easing) {
+            if (drawdown <= -30) {
+                return {
+                    icon: '🟢',
+                    title: 'Aflojamiento + BTC en descuento',
+                    color: '#10b981',
+                    action: 'Viento macro a favor con BTC todavía correctivo. Acumulación escalonada sobre soportes 4H/1D; confirmar con volumen.'
+                };
+            }
+            if (drawdown <= -10) {
+                return {
+                    icon: '🟢',
+                    title: 'Aflojamiento con BTC corrigiendo',
+                    color: '#10b981',
+                    action: 'La Fed afloja y BTC descuenta parte del ciclo. DCA táctico y stops bajo mínimos crecientes.'
+                };
+            }
+            return {
+                icon: '🟡',
+                title: 'Aflojamiento + BTC extendido',
+                color: '#f59e0b',
+                action: 'Liquidez favorable, pero BTC cerca de máximos. Mantener tendencia con trailing stops y tomar parciales.'
+            };
+        }
+        if (restrictive) {
+            if (drawdown <= -50) {
+                return {
+                    icon: '🟠',
+                    title: 'Restricción + BTC en descuento profundo',
+                    color: '#f59e0b',
+                    action: 'Macro en contra, pero el precio ya descuenta mucho. Zona histórica de acumulación: DCA escalonado, sin apalancamiento y stops estrictos.'
+                };
+            }
+            if (drawdown <= -20) {
+                return {
+                    icon: '🔴',
+                    title: 'Restricción + BTC correctivo',
+                    color: '#ef4444',
+                    action: 'Presión macro restrictiva y estructura débil. Reducir beta, priorizar liquidez y esperar confirmación de suelo.'
+                };
+            }
+            return {
+                icon: '🔴',
+                title: 'Restricción + BTC cerca de máximos',
+                color: '#ef4444',
+                action: 'Riesgo de compresión de liquidez con BTC extendido. Tomar parciales, subir stops y evitar nuevo apalancamiento.'
+            };
+        }
+        return {
+            icon: '⚪',
+            title: 'Fed en pausa / neutral',
+            color: '#9ca3af',
+            action: 'Sin impulso macro claro. Opera según estructura 4H/1D, volumen y rotación; la liquidez manda.'
+        };
+    }
+
+    function render() {
+        const meta = REGIMES[state.regime] || REGIMES.pause;
+
+        setText('p7f-regime', meta.label);
+        setText('p7f-regime-badge', meta.badge);
+        setText('p7f-regime-sub', meta.desc);
+        setText('p7f-consecutive', `${state.consecutiveMoves} ${state.consecutiveMoves === 1 ? 'movimiento consecutivo' : 'movimientos consecutivos'}`);
+
+        const regimeCard = document.getElementById('p7f-regime-card');
+        if (regimeCard) regimeCard.style.borderLeftColor = meta.color;
+        const regimeValue = document.getElementById('p7f-regime');
+        if (regimeValue) regimeValue.style.color = meta.color;
+        const regimeBadge = document.getElementById('p7f-regime-badge');
+        if (regimeBadge) {
+            regimeBadge.style.color = meta.color;
+            regimeBadge.style.borderColor = `${meta.color}66`;
+            regimeBadge.style.background = `${meta.color}12`;
+        }
+
+        setText('p7f-rate', state.rateRange);
+        setText('p7f-last-decision', `Última: ${fmtDate(state.lastDecisionDate)}`);
+        setText('p7f-last-note', state.lastDecisionNote || 'Sin nota');
+
+        const fomc = getFomcInfo();
+        setText('p7f-fomc-days', fomc.daysText);
+        setText('p7f-fomc-date', fomc.dateText);
+        setText('p7f-fomc-time', 'Horario del comunicado · UTC');
+        const fomcBadge = document.getElementById('p7f-fomc-badge');
+        if (fomcBadge) {
+            const badgeColors = { red: '#ef4444', amber: '#f59e0b', blue: '#3b82f6' };
+            const badgeColor = badgeColors[fomc.tone] || '#9ca3af';
+            fomcBadge.textContent = fomc.badge;
+            fomcBadge.style.color = badgeColor;
+            fomcBadge.style.borderColor = badgeColor;
+        }
+        const fomcDays = document.getElementById('p7f-fomc-days');
+        if (fomcDays) {
+            fomcDays.style.color = fomc.tone === 'red' ? '#fca5a5' : fomc.tone === 'amber' ? '#fcd34d' : '#93c5fd';
+        }
+
+        const drawdown = finite(btcPrice) && state.btcAthRef > 0
+            ? ((btcPrice / state.btcAthRef) - 1) * 100
+            : null;
+        setText('p7f-btc-price', finite(btcPrice) ? fmtMoney(btcPrice) : '—');
+        const btcStatus = document.getElementById('p7f-btc-status');
+        const drawdownEl = document.getElementById('p7f-drawdown');
+        if (finite(drawdown)) {
+            const positive = drawdown >= 0;
+            setText('p7f-drawdown', `${positive ? '+' : '-'}${num1.format(Math.abs(drawdown))}% ${positive ? 'sobre' : 'desde'} ATH`);
+            if (btcStatus) {
+                btcStatus.textContent = positive ? 'Nuevo ATH' : 'Bajo ATH';
+                btcStatus.style.color = positive ? '#6ee7b7' : '#fca5a5';
+                btcStatus.style.borderColor = positive ? '#10b981' : '#ef4444';
+            }
+            if (drawdownEl) drawdownEl.style.color = positive ? '#6ee7b7' : '#fca5a5';
+        } else {
+            setText('p7f-drawdown', '—');
+            if (btcStatus) {
+                btcStatus.textContent = 'Sin precio';
+                btcStatus.style.color = '#9ca3af';
+                btcStatus.style.borderColor = '#374151';
+            }
+            if (drawdownEl) drawdownEl.style.color = '#9ca3af';
+        }
+        const priceTime = priceAt ? new Date(priceAt).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) : null;
+        setText('p7f-ath', `ATH ref. ${fmtMoney(state.btcAthRef)}${priceTime ? ` · Binance ${priceTime}` : ' · sin precio en vivo'}`);
+
+        const stance = getStance(drawdown);
+        let action = stance.action;
+        if (fomc.diffMs != null && fomc.diffMs > 0 && fomc.diffMs <= 7 * 86400000) {
+            action += ' FOMC en menos de 7 días: baja tamaño de posición y evita apalancamiento antes del anuncio.';
+        }
+        setText('p7f-verdict-title', `${stance.icon} ${stance.title}`);
+        setText('p7f-verdict-action', action);
+        setText('p7f-verdict-icon', stance.icon);
+        const verdict = document.getElementById('p7f-verdict');
+        if (verdict) {
+            verdict.style.borderColor = `${stance.color}88`;
+            verdict.style.background = `${stance.color}0d`;
+        }
+        const verdictTitle = document.getElementById('p7f-verdict-title');
+        if (verdictTitle) verdictTitle.style.color = stance.color;
+
+        const lastTs = Date.parse(`${state.lastDecisionDate}T00:00:00Z`);
+        const nextTs = Date.parse(state.nextFomcDate);
+        let progress = 0;
+        let timelineNote = 'Revisa las fechas en el editor';
+        if (finite(lastTs) && finite(nextTs) && nextTs > lastTs) {
+            const now = Date.now();
+            progress = Math.max(0, Math.min(100, ((now - lastTs) / (nextTs - lastTs)) * 100));
+            const since = Math.max(0, Math.floor((now - lastTs) / 86400000));
+            const left = Math.max(0, Math.ceil((nextTs - now) / 86400000));
+            timelineNote = `${since} d desde la última decisión · ${left} d restantes`;
+        }
+        const progressEl = document.getElementById('p7f-progress');
+        if (progressEl) progressEl.style.width = `${progress}%`;
+        const todayEl = document.getElementById('p7f-today-marker');
+        if (todayEl) todayEl.style.left = `${progress}%`;
+        setText('p7f-timeline-note', timelineNote);
+        setText('p7f-tl-last', fmtDate(state.lastDecisionDate));
+        setText('p7f-tl-next', fmtDateTimeUtc(state.nextFomcDate));
+    }
+
+    function fillEditor() {
+        const setValue = (id, value) => {
+            const el = document.getElementById(id);
+            if (el) el.value = value;
+        };
+        setValue('p7f-in-regime', state.regime);
+        setValue('p7f-in-rate', state.rateRange);
+        setValue('p7f-in-moves', String(state.consecutiveMoves));
+        setValue('p7f-in-last-date', state.lastDecisionDate);
+        setValue('p7f-in-next', toLocalInput(state.nextFomcDate));
+        setValue('p7f-in-ath', String(state.btcAthRef));
+        setValue('p7f-in-note', state.lastDecisionNote);
+        const msg = document.getElementById('p7f-editor-msg');
+        if (msg) msg.textContent = '';
+    }
+
+    function openEditor() {
+        const editor = document.getElementById('p7f-editor');
+        if (!editor) return;
+        const willShow = editor.hidden;
+        editor.hidden = !willShow;
+        if (willShow) fillEditor();
+    }
+
+    function applyEditor() {
+        const readValue = (id) => {
+            const el = document.getElementById(id);
+            return el ? el.value : '';
+        };
+        const regime = readValue('p7f-in-regime');
+        const rateRange = readValue('p7f-in-rate').trim();
+        const moves = Number(readValue('p7f-in-moves'));
+        const lastDate = readValue('p7f-in-last-date');
+        const nextLocal = readValue('p7f-in-next');
+        const ath = Number(readValue('p7f-in-ath'));
+        const note = readValue('p7f-in-note').trim();
+        const msg = document.getElementById('p7f-editor-msg');
+
+        if (!REGIMES[regime]) {
+            if (msg) msg.textContent = 'Selecciona un régimen válido.';
+            return;
+        }
+        if (!rateRange) {
+            if (msg) msg.textContent = 'Introduce el rango de tasas objetivo.';
+            return;
+        }
+        if (!Number.isInteger(moves) || moves < 0) {
+            if (msg) msg.textContent = 'Los movimientos consecutivos deben ser un entero ≥ 0.';
+            return;
+        }
+        if (!isDateOnly(lastDate)) {
+            if (msg) msg.textContent = 'La fecha de la última decisión no es válida.';
+            return;
+        }
+        const nextDate = new Date(nextLocal);
+        if (Number.isNaN(nextDate.getTime())) {
+            if (msg) msg.textContent = 'La fecha del próximo FOMC no es válida.';
+            return;
+        }
+        if (!finite(ath) || ath <= 0) {
+            if (msg) msg.textContent = 'El ATH de referencia debe ser un número mayor que 0.';
+            return;
+        }
+
+        state = sanitize({
+            regime,
+            rateRange,
+            consecutiveMoves: moves,
+            lastDecisionDate: lastDate,
+            lastDecisionNote: note,
+            nextFomcDate: nextDate.toISOString(),
+            btcAthRef: ath
+        });
+        const saved = saveState();
+        render();
+        const editor = document.getElementById('p7f-editor');
+        if (editor) editor.hidden = true;
+        setStatus(saved
+            ? '✅ Configuración macro guardada en este navegador.'
+            : '⚠️ Configuración aplicada, pero no se pudo guardar en localStorage.', saved ? 'ok' : 'warn');
+    }
+
+    function resetState() {
+        state = { ...DEFAULT_STATE };
+        const saved = saveState();
+        render();
+        const editor = document.getElementById('p7f-editor');
+        if (editor && !editor.hidden) fillEditor();
+        setStatus(saved
+            ? '↺ Valores por defecto restaurados y guardados.'
+            : '↺ Valores por defecto aplicados; localStorage no disponible.', saved ? 'ok' : 'warn');
+    }
+
+    async function loadBtc(force) {
+        if (priceLoading) return;
+        if (!force && finite(btcPrice) && (Date.now() - priceAt) < PRICE_MS) {
+            render();
+            return;
+        }
+        priceLoading = true;
+        priceAttemptAt = Date.now();
+        if (!finite(btcPrice)) {
+            setText('p7f-btc-price', '…');
+            setText('p7f-ath', 'Consultando Binance…');
+        }
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), PRICE_TIMEOUT);
+        try {
+            const response = await fetch('https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT', {
+                signal: controller.signal,
+                cache: 'no-store',
+                credentials: 'omit'
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const json = await response.json();
+            const price = Number(json && json.price);
+            if (finite(price) && price > 0) {
+                btcPrice = price;
+                priceAt = Date.now();
+            }
+        } catch (error) {
+            if (!finite(btcPrice)) priceAt = 0;
+        } finally {
+            window.clearTimeout(timer);
+            priceLoading = false;
+            render();
+        }
+    }
+
+    function startTicker() {
+        if (ticker) return;
+        ticker = window.setInterval(() => {
+            if (pane.style.display !== 'block') return;
+            if (!priceLoading && (Date.now() - priceAttemptAt) > PRICE_MS) loadBtc(false);
+            render();
+        }, 60000);
+    }
+
+    const loaded = readState();
+    state = loaded.state;
+    savedOnLoad = loaded.saved;
+    storageError = loaded.error;
+
+    const card = document.createElement('section');
+    card.id = CARD_ID;
+    card.className = 'p7f-card';
+    card.innerHTML = `
+        <div class="p7f-head">
+            <div class="p7f-main">
+                <div class="p7f-eyebrow">🏛️ Monitor macro · FED &amp; FOMC</div>
+                <div class="p7f-title">Monitor FED &amp; FOMC vs. Bitcoin</div>
+                <div class="p7f-sub">Régimen, tasas y próxima decisión · configuración local persistente sin claves.</div>
+            </div>
+            <div class="p7f-actions">
+                <button type="button" id="p7f-refresh">🔄 BTC</button>
+                <button type="button" id="p7f-edit">✏️ Editar macro</button>
+                <button type="button" id="p7f-reset">↺ Restablecer</button>
+            </div>
+        </div>
+
+        <div id="p7f-status" class="p7f-status">Cargando configuración local…</div>
+
+        <div class="p7f-kpis">
+            <div class="p7f-kpi p7f-regime" id="p7f-regime-card">
+                <div class="p7f-kpi-head"><span>Régimen Fed</span><b id="p7f-regime-badge" class="p7f-badge">—</b></div>
+                <strong id="p7f-regime">—</strong>
+                <div id="p7f-regime-sub" class="p7f-state">—</div>
+                <small id="p7f-consecutive">—</small>
+            </div>
+            <div class="p7f-kpi">
+                <div class="p7f-kpi-head"><span>Tasa objetivo</span><b>Fed funds</b></div>
+                <strong id="p7f-rate">—</strong>
+                <div id="p7f-last-decision" class="p7f-state">—</div>
+                <small id="p7f-last-note">—</small>
+            </div>
+            <div class="p7f-kpi">
+                <div class="p7f-kpi-head"><span>Próximo FOMC</span><b id="p7f-fomc-badge" class="p7f-badge">—</b></div>
+                <strong id="p7f-fomc-days">—</strong>
+                <div id="p7f-fomc-date" class="p7f-state">—</div>
+                <small id="p7f-fomc-time">—</small>
+            </div>
+            <div class="p7f-kpi">
+                <div class="p7f-kpi-head"><span>BTC vs ATH</span><b id="p7f-btc-status" class="p7f-badge">—</b></div>
+                <strong id="p7f-btc-price">—</strong>
+                <div id="p7f-drawdown" class="p7f-state">—</div>
+                <small id="p7f-ath">—</small>
+            </div>
+            <div class="p7f-kpi p7f-verdict" id="p7f-verdict">
+                <div class="p7f-kpi-head"><span>Lectura operativa</span><b id="p7f-verdict-icon">—</b></div>
+                <strong id="p7f-verdict-title">—</strong>
+                <p id="p7f-verdict-action">—</p>
+            </div>
+        </div>
+
+        <div class="p7f-timeline">
+            <div class="p7f-timeline-top">
+                <span>Última decisión</span>
+                <span id="p7f-timeline-note">—</span>
+                <span>Próximo FOMC</span>
+            </div>
+            <div class="p7f-track">
+                <i id="p7f-progress"></i>
+                <b id="p7f-today-marker"></b>
+            </div>
+            <div class="p7f-timeline-labels">
+                <span id="p7f-tl-last">—</span>
+                <span id="p7f-tl-next">—</span>
+            </div>
+        </div>
+
+        <div id="p7f-editor" class="p7f-editor" hidden>
+            <div class="p7f-editor-head">
+                <strong>Configuración macro editable</strong>
+                <span>Se guarda solo en este navegador</span>
+            </div>
+            <div class="p7f-editor-grid">
+                <label>Régimen
+                    <select id="p7f-in-regime">
+                        <option value="hiking">Hiking · subiendo tasas</option>
+                        <option value="cutting">Cutting · bajando tasas</option>
+                        <option value="pause">Pausa · hold</option>
+                        <option value="qt">QT · drenaje de liquidez</option>
+                        <option value="qe">QE · inyección de liquidez</option>
+                    </select>
+                </label>
+                <label>Tasa objetivo <input id="p7f-in-rate" type="text" maxlength="40" placeholder="4.00% - 4.25%" /></label>
+                <label>Movimientos consecutivos <input id="p7f-in-moves" type="number" min="0" max="99" step="1" /></label>
+                <label>Última decisión <input id="p7f-in-last-date" type="date" /></label>
+                <label>Próximo FOMC <input id="p7f-in-next" type="datetime-local" /></label>
+                <label>BTC ATH referencia ($) <input id="p7f-in-ath" type="number" min="1" step="1" /></label>
+                <label class="p7f-field-wide">Nota de la última decisión <input id="p7f-in-note" type="text" maxlength="180" /></label>
+            </div>
+            <div class="p7f-editor-actions">
+                <button type="button" id="p7f-save">Guardar configuración</button>
+                <button type="button" id="p7f-cancel">Cancelar</button>
+                <span>Clave: <code>crypto_p7_fed_regime_v1</code></span>
+            </div>
+            <div id="p7f-editor-msg" class="p7f-editor-msg"></div>
+        </div>
+
+        <details class="p7f-note">
+            <summary>ℹ️ Cómo se guarda y qué mide este monitor</summary>
+            <p>La configuración de régimen, tasas, fechas y ATH de referencia vive en <code>localStorage</code> bajo la clave <code>crypto_p7_fed_regime_v1</code>: no hay claves ni backend. El precio de BTC se consulta a Binance y el drawdown se calcula frente al ATH editable. Es una brújula de contexto macro, no asesoría financiera.</p>
+        </details>
+    `;
+
+    const foot = pane.querySelector('.p7b-foot');
+    if (foot) foot.insertAdjacentElement('beforebegin', card);
+    else pane.appendChild(card);
+
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        .p7f-card { background:#111827; border:1px solid #1f2937; border-left:3px solid #3b82f6; border-radius:10px; padding:10px 12px; margin-top:10px; margin-bottom:10px; }
+        .p7f-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; }
+        .p7f-main { min-width:220px; flex:1; }
+        .p7f-eyebrow { font-size:8.5px; text-transform:uppercase; letter-spacing:.06em; color:#3b82f6; font-weight:800; }
+        .p7f-title { font-size:15px; font-weight:800; color:#e5e7eb; margin-top:2px; line-height:1.2; }
+        .p7f-sub { font-size:9.5px; color:#9ca3af; margin-top:2px; line-height:1.4; }
+        .p7f-actions { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+        .p7f-actions button { background:#151924; border:1px solid #374151; color:#d1d5db; border-radius:5px; padding:4px 8px; font-size:8.5px; font-weight:700; cursor:pointer; }
+        .p7f-actions button:hover { border-color:#3b82f6; color:#93c5fd; }
+        .p7f-status { font-size:9px; color:#9ca3af; line-height:1.4; margin:7px 0; }
+        .p7f-status.is-ok { color:#6ee7b7; }
+        .p7f-status.is-warn { color:#fcd34d; }
+        .p7f-kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; margin-bottom:8px; }
+        .p7f-kpi { background:#0b0e14; border:1px solid #1f2937; border-radius:6px; padding:7px 8px; min-width:0; }
+        .p7f-regime { border-left:3px solid #ef4444; }
+        .p7f-kpi-head { display:flex; justify-content:space-between; align-items:center; gap:6px; }
+        .p7f-kpi-head span { font-size:7.5px; text-transform:uppercase; letter-spacing:.04em; color:#9ca3af; }
+        .p7f-kpi-head b { font-size:8px; color:#9ca3af; font-weight:600; }
+        .p7f-badge { border:1px solid #374151; border-radius:99px; padding:0 5px; line-height:1.5; white-space:nowrap; }
+        .p7f-kpi strong { display:block; font-size:20px; line-height:1.1; color:#fff; margin-top:3px; }
+        .p7f-state { font-size:8.5px; color:#9ca3af; line-height:1.3; margin-top:2px; }
+        .p7f-kpi small { display:block; font-size:7.5px; color:#6b7280; margin-top:2px; line-height:1.35; overflow-wrap:anywhere; }
+        .p7f-verdict { grid-column:1/-1; border-color:#374151; }
+        .p7f-verdict strong { display:block; font-size:12px; font-weight:800; margin-top:4px; line-height:1.25; }
+        .p7f-verdict p { margin:4px 0 0; font-size:8.5px; color:#cbd5e1; line-height:1.45; }
+        #p7f-verdict-icon { font-size:14px; border:1px solid #374151; border-radius:99px; padding:0 5px; }
+        .p7f-timeline { background:#0b0e14; border:1px solid #1f2937; border-radius:7px; padding:7px 8px; margin-bottom:8px; }
+        .p7f-timeline-top { display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; font-size:7.5px; color:#9ca3af; }
+        #p7f-timeline-note { color:#93c5fd; }
+        .p7f-track { position:relative; height:8px; background:#1f2937; border-radius:99px; margin:6px 0 3px; }
+        .p7f-track i { display:block; height:100%; width:0; background:linear-gradient(90deg,#3b82f6,#10b981); border-radius:99px; transition:width .25s ease; }
+        .p7f-track b { position:absolute; top:-3px; bottom:-3px; width:2px; background:#fff; box-shadow:0 0 6px #fff; transform:translateX(-1px); }
+        .p7f-timeline-labels { display:flex; justify-content:space-between; gap:6px; font-size:7.5px; color:#6b7280; }
+        .p7f-editor { background:#0b0e14; border:1px solid #3b82f6; border-radius:7px; padding:8px; margin-bottom:8px; }
+        .p7f-editor-head { display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; align-items:baseline; }
+        .p7f-editor-head strong { font-size:9.5px; color:#93c5fd; }
+        .p7f-editor-head span { font-size:8px; color:#6b7280; }
+        .p7f-editor-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin-top:6px; }
+        .p7f-editor-grid label { display:flex; flex-direction:column; gap:2px; font-size:8px; color:#9ca3af; }
+        .p7f-editor-grid input, .p7f-editor-grid select { width:100%; box-sizing:border-box; background:#111827; border:1px solid #374151; color:#fff; border-radius:5px; padding:5px 6px; font-size:10.5px; }
+        .p7f-field-wide { grid-column:span 3; }
+        .p7f-editor-actions { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-top:7px; }
+        .p7f-editor-actions button { background:#151924; border:1px solid #374151; color:#d1d5db; border-radius:5px; padding:3px 7px; font-size:8.5px; font-weight:700; cursor:pointer; }
+        .p7f-editor-actions button:hover { border-color:#3b82f6; color:#93c5fd; }
+        .p7f-editor-actions span { font-size:7.5px; color:#6b7280; }
+        .p7f-editor-actions code { color:#93c5fd; }
+        .p7f-editor-msg { min-height:11px; margin-top:4px; font-size:8px; color:#fca5a5; }
+        .p7f-note { background:#0b0e14; border:1px solid #1f2937; border-radius:7px; padding:7px 9px; }
+        .p7f-note summary { cursor:pointer; color:#3b82f6; font-size:9.5px; font-weight:700; list-style:none; }
+        .p7f-note summary::-webkit-details-marker { display:none; }
+        .p7f-note summary::before { content:'▸ '; }
+        .p7f-note[open] summary::before { content:'▾ '; }
+        .p7f-note p { margin:6px 0 0; font-size:8.5px; color:#cbd5e1; line-height:1.5; }
+        .p7f-note code { color:#93c5fd; }
+        @media (max-width: 900px) { .p7f-kpis { grid-template-columns:1fr 1fr; } }
+        @media (max-width: 560px) {
+            .p7f-kpis { grid-template-columns:1fr; }
+            .p7f-editor-grid { grid-template-columns:1fr; }
+            .p7f-field-wide { grid-column:auto; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    document.getElementById('p7f-edit').addEventListener('click', openEditor);
+    document.getElementById('p7f-save').addEventListener('click', applyEditor);
+    document.getElementById('p7f-cancel').addEventListener('click', () => {
+        const editor = document.getElementById('p7f-editor');
+        if (editor) editor.hidden = true;
+    });
+    document.getElementById('p7f-reset').addEventListener('click', resetState);
+    document.getElementById('p7f-refresh').addEventListener('click', () => loadBtc(true));
+
+    const tab = document.getElementById('p7b-tab');
+    if (tab) tab.addEventListener('click', () => {
+        render();
+        loadBtc(false);
+    });
+
+    if (storageError) {
+        setStatus('⚠️ localStorage no disponible; usando valores por defecto.', 'warn');
+    } else if (savedOnLoad) {
+        setStatus('Configuración local cargada. Edita los valores con «✏️ Editar macro».');
+    } else {
+        setStatus('Valores por defecto. Edita la macro y guarda tu configuración.');
+    }
+
+    render();
+    startTicker();
+    if (pane.style.display === 'block') window.setTimeout(() => loadBtc(false), 120);
+})();
