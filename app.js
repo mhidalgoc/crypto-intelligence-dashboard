@@ -40077,3 +40077,607 @@ window.CryptoSecurityEngine = (function initCryptoSecurityEngine() {
     startTicker();
     if (pane.style.display === 'block') window.setTimeout(() => loadBtc(false), 120);
 })();
+
+// ============================================================================
+// PANEL 07 · BENNER · MAPA DE CICLO BTC
+// Fibonacci 0.618 / 0.786 + caja verde configurable + estocástico semanal.
+// Se inserta debajo de las tarjetas KPI del Monitor FED, sin tocar el resto.
+// ============================================================================
+(function initPanel7BtcFiboMap() {
+    'use strict';
+
+    const FED_CARD_ID = 'p7f-card';
+    const CARD_ID = 'p7fb-card';
+    const STYLE_ID = 'panel7-btc-fibo-style';
+    const KEY = 'crypto_p7_btc_fibo_v1';
+    const CACHE_MS = 5 * 60 * 1000;
+    const FETCH_TIMEOUT = 7000;
+
+    if (document.getElementById(CARD_ID)) return;
+    const fedCard = document.getElementById(FED_CARD_ID);
+    if (!fedCard) return;
+    const kpiGrid = fedCard.querySelector('.p7f-kpis');
+    if (!kpiGrid) return;
+
+    const DEFAULT_STATE = {
+        cycleHigh: 126480.82,
+        cycleLow: 15637.36,
+        mode: 'linear',
+        greenBoxTopRatio: 0.70,
+        greenBoxBottomRatio: 0.85
+    };
+
+    const MESES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+    const num1 = new Intl.NumberFormat('es-ES', { minimumFractionDigits: 1, maximumFractionDigits: 1, useGrouping: true });
+    const ratioFmt = new Intl.NumberFormat('es-ES', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+    const moneyFmt = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 0, useGrouping: true });
+
+    let state = { ...DEFAULT_STATE };
+    let btcPrice = null;
+    let weekly = null;
+    let cache = { at: 0, rows: null };
+    let loading = false;
+
+    function finite(value) {
+        return Number.isFinite(value);
+    }
+
+    function setText(id, value) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = value;
+    }
+
+    function fmtMoney(value) {
+        return finite(value) ? `$${moneyFmt.format(value)}` : '—';
+    }
+
+    function sanitize(input) {
+        const out = { ...DEFAULT_STATE, ...(input && typeof input === 'object' ? input : {}) };
+        const high = Number(out.cycleHigh);
+        const low = Number(out.cycleLow);
+        out.cycleHigh = finite(high) && high > 0 ? high : DEFAULT_STATE.cycleHigh;
+        out.cycleLow = finite(low) && low > 0 && low < out.cycleHigh ? low : DEFAULT_STATE.cycleLow;
+        out.mode = out.mode === 'log' ? 'log' : 'linear';
+        const top = Number(out.greenBoxTopRatio);
+        const bottom = Number(out.greenBoxBottomRatio);
+        out.greenBoxTopRatio = finite(top) && top >= 0 && top < 1 ? top : DEFAULT_STATE.greenBoxTopRatio;
+        out.greenBoxBottomRatio = finite(bottom) && bottom > 0 && bottom <= 1 ? bottom : DEFAULT_STATE.greenBoxBottomRatio;
+        if (out.greenBoxBottomRatio <= out.greenBoxTopRatio) {
+            out.greenBoxTopRatio = DEFAULT_STATE.greenBoxTopRatio;
+            out.greenBoxBottomRatio = DEFAULT_STATE.greenBoxBottomRatio;
+        }
+        return out;
+    }
+
+    function readState() {
+        try {
+            const raw = window.localStorage.getItem(KEY);
+            if (!raw) return { state: { ...DEFAULT_STATE }, saved: false };
+            return { state: sanitize(JSON.parse(raw)), saved: true };
+        } catch (error) {
+            return { state: { ...DEFAULT_STATE }, saved: false, error: true };
+        }
+    }
+
+    function saveState() {
+        try {
+            window.localStorage.setItem(KEY, JSON.stringify(state));
+            return true;
+        } catch (error) {
+            return false;
+        }
+    }
+
+    function setStatus(message, tone) {
+        const el = document.getElementById('p7fb-status');
+        if (!el) return;
+        el.textContent = message;
+        el.className = 'p7fb-status' + (tone ? ` is-${tone}` : '');
+    }
+
+    function fibPrice(ratio) {
+        const high = state.cycleHigh;
+        const low = state.cycleLow;
+        if (state.mode === 'log') {
+            return Math.exp(Math.log(high) - ratio * (Math.log(high) - Math.log(low)));
+        }
+        return high - ratio * (high - low);
+    }
+
+    function priceRatio(price) {
+        const high = state.cycleHigh;
+        const low = state.cycleLow;
+        if (!finite(price) || price <= 0) return null;
+        if (state.mode === 'log') {
+            return (Math.log(high) - Math.log(price)) / (Math.log(high) - Math.log(low));
+        }
+        return (high - price) / (high - low);
+    }
+
+    function zoneFor(ratio) {
+        if (!finite(ratio)) return { label: 'Sin precio', color: '#9ca3af' };
+        if (ratio < 0) return { label: 'Por encima del máximo', color: '#fca5a5' };
+        if (ratio > 1) return { label: 'Por debajo del mínimo', color: '#fcd34d' };
+        if (ratio < 0.618) return { label: 'Zona alta / extensión', color: '#fca5a5' };
+        if (ratio < state.greenBoxTopRatio) return { label: 'Corrección', color: '#93c5fd' };
+        if (ratio <= state.greenBoxBottomRatio) return { label: 'Dentro de la caja verde', color: '#6ee7b7' };
+        return { label: 'Zona profunda', color: '#fcd34d' };
+    }
+
+    function fmtWeek(ts) {
+        const date = new Date(ts);
+        if (Number.isNaN(date.getTime())) return 'Semana en curso';
+        return `Semana del ${date.getUTCDate()} ${MESES[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+    }
+
+    function sma(values, period) {
+        const out = [];
+        for (let i = period - 1; i < values.length; i += 1) {
+            let sum = 0;
+            for (let j = i - period + 1; j <= i; j += 1) sum += values[j];
+            out.push(sum / period);
+        }
+        return out;
+    }
+
+    function computeStoch(rows) {
+        const period = 14;
+        if (!Array.isArray(rows) || rows.length < period + 6) return null;
+        const raw = [];
+        for (let i = period - 1; i < rows.length; i += 1) {
+            const slice = rows.slice(i - period + 1, i + 1);
+            const high = Math.max(...slice.map((row) => row.high));
+            const low = Math.min(...slice.map((row) => row.low));
+            raw.push(high === low ? 50 : ((rows[i].close - low) / (high - low)) * 100);
+        }
+        const k = sma(raw, 3);
+        const d = sma(k, 3);
+        if (!k.length || !d.length) return null;
+        const lastK = k[k.length - 1];
+        const lastD = d[d.length - 1];
+        const prevK = k.length > 1 ? k[k.length - 2] : null;
+        const prevD = d.length > 1 ? d[d.length - 2] : null;
+        let cross = 'Sin cruce';
+        if (finite(prevK) && finite(prevD)) {
+            if (prevK <= prevD && lastK > lastD) cross = 'Cruce alcista';
+            else if (prevK >= prevD && lastK < lastD) cross = 'Cruce bajista';
+        }
+        return { k, d, lastK, lastD, prevK, prevD, cross };
+    }
+
+    function renderSpark(k, d) {
+        const svg = document.getElementById('p7fb-spark');
+        if (!svg) return;
+        const width = 260;
+        const height = 54;
+        const pad = 4;
+        const n = Math.min(26, k.length, d.length);
+        if (n < 2) {
+            svg.innerHTML = '';
+            return;
+        }
+        const kk = k.slice(-n);
+        const dd = d.slice(-n);
+        const x = (index) => pad + (index / (n - 1)) * (width - 2 * pad);
+        const y = (value) => height - pad - (Math.max(0, Math.min(100, value)) / 100) * (height - 2 * pad);
+        const points = (series) => series.map((value, index) => `${x(index).toFixed(1)},${y(value).toFixed(1)}`).join(' ');
+        svg.innerHTML = `
+            <line x1="${pad}" y1="${y(80)}" x2="${width - pad}" y2="${y(80)}" stroke="rgba(239,68,68,.35)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke" />
+            <line x1="${pad}" y1="${y(20)}" x2="${width - pad}" y2="${y(20)}" stroke="rgba(16,185,129,.35)" stroke-dasharray="2 3" vector-effect="non-scaling-stroke" />
+            <polyline points="${points(kk)}" fill="none" stroke="#3b82f6" stroke-width="1.5" vector-effect="non-scaling-stroke" />
+            <polyline points="${points(dd)}" fill="none" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="3 2" vector-effect="non-scaling-stroke" />
+        `;
+    }
+
+    function renderStoch(stoch) {
+        const badge = document.getElementById('p7fb-stoch-badge');
+        if (!stoch) {
+            setText('p7fb-k', '—');
+            setText('p7fb-d', '—');
+            setText('p7fb-cross', '—');
+            setText('p7fb-stoch-note', 'Sin datos semanales');
+            if (badge) {
+                badge.textContent = 'N/D';
+                badge.style.color = '#9ca3af';
+                badge.style.borderColor = '#374151';
+            }
+            ['p7fb-k-marker', 'p7fb-d-marker'].forEach((id) => {
+                const marker = document.getElementById(id);
+                if (marker) marker.hidden = true;
+            });
+            renderSpark([], []);
+            return;
+        }
+        setText('p7fb-k', num1.format(stoch.lastK));
+        setText('p7fb-d', num1.format(stoch.lastD));
+        setText('p7fb-cross', stoch.cross);
+        const isOversold = stoch.lastK <= 20;
+        const isOverbought = stoch.lastK >= 80;
+        if (badge) {
+            badge.textContent = isOversold ? 'Sobreventa' : isOverbought ? 'Sobrecompra' : 'Neutral';
+            badge.style.color = isOversold ? '#6ee7b7' : isOverbought ? '#fca5a5' : '#fcd34d';
+            badge.style.borderColor = isOversold ? '#10b981' : isOverbought ? '#ef4444' : '#f59e0b';
+        }
+        const crossEl = document.getElementById('p7fb-cross');
+        if (crossEl) {
+            crossEl.style.color = stoch.cross === 'Cruce alcista' ? '#6ee7b7'
+                : stoch.cross === 'Cruce bajista' ? '#fca5a5'
+                    : '#9ca3af';
+        }
+        const kMarker = document.getElementById('p7fb-k-marker');
+        const dMarker = document.getElementById('p7fb-d-marker');
+        if (kMarker) {
+            kMarker.style.left = `${Math.max(0, Math.min(100, stoch.lastK))}%`;
+            kMarker.hidden = false;
+        }
+        if (dMarker) {
+            dMarker.style.left = `${Math.max(0, Math.min(100, stoch.lastD))}%`;
+            dMarker.hidden = false;
+        }
+        renderSpark(stoch.k, stoch.d);
+    }
+
+    function render() {
+        const fib618 = fibPrice(0.618);
+        const fib786 = fibPrice(0.786);
+        const boxTop = fibPrice(state.greenBoxTopRatio);
+        const boxBottom = fibPrice(state.greenBoxBottomRatio);
+
+        setText('p7fb-high', `Máx ${fmtMoney(state.cycleHigh)}`);
+        setText('p7fb-low', `Mín ${fmtMoney(state.cycleLow)}`);
+        setText('p7fb-fib618', `0.618 · ${fmtMoney(fib618)}`);
+        setText('p7fb-fib786', `0.786 · ${fmtMoney(fib786)}`);
+        setText('p7fb-box-label', `Caja verde ${fmtMoney(boxTop)} – ${fmtMoney(boxBottom)}`);
+        const modeEl = document.getElementById('p7fb-mode');
+        if (modeEl) {
+            modeEl.textContent = state.mode === 'log' ? 'Log' : 'Lineal';
+            modeEl.style.color = state.mode === 'log' ? '#93c5fd' : '#6ee7b7';
+            modeEl.style.borderColor = state.mode === 'log' ? '#3b82f6' : '#10b981';
+        }
+
+        const line618 = document.getElementById('p7fb-line-618');
+        const line786 = document.getElementById('p7fb-line-786');
+        if (line618) line618.style.top = '61.8%';
+        if (line786) line786.style.top = '78.6%';
+        const box = document.getElementById('p7fb-box');
+        if (box) {
+            box.style.top = `${state.greenBoxTopRatio * 100}%`;
+            box.style.height = `${(state.greenBoxBottomRatio - state.greenBoxTopRatio) * 100}%`;
+        }
+
+        const ratio = priceRatio(btcPrice);
+        const priceLine = document.getElementById('p7fb-line-price');
+        if (finite(ratio)) {
+            const clamped = Math.max(0, Math.min(100, ratio * 100));
+            const outside = ratio < 0 || ratio > 1 ? ' · fuera' : '';
+            setText('p7fb-btc', fmtMoney(btcPrice));
+            setText('p7fb-ratio', `Ratio ${ratioFmt.format(ratio)}`);
+            if (priceLine) {
+                priceLine.style.top = `${clamped}%`;
+                priceLine.hidden = false;
+                const label = priceLine.querySelector('span');
+                if (label) label.textContent = `BTC ${fmtMoney(btcPrice)} · ${ratioFmt.format(ratio)}${outside}`;
+            }
+            const zone = zoneFor(ratio);
+            const zoneEl = document.getElementById('p7fb-zone');
+            if (zoneEl) {
+                zoneEl.textContent = zone.label;
+                zoneEl.style.color = zone.color;
+                zoneEl.style.borderColor = zone.color;
+            }
+        } else {
+            setText('p7fb-btc', '—');
+            setText('p7fb-ratio', 'Ratio —');
+            if (priceLine) priceLine.hidden = true;
+            const zoneEl = document.getElementById('p7fb-zone');
+            if (zoneEl) {
+                zoneEl.textContent = 'Sin precio';
+                zoneEl.style.color = '#9ca3af';
+                zoneEl.style.borderColor = '#374151';
+            }
+        }
+    }
+
+    function fillEditor() {
+        const setValue = (id, value) => {
+            const el = document.getElementById(id);
+            if (el) el.value = value;
+        };
+        setValue('p7fb-in-high', String(state.cycleHigh));
+        setValue('p7fb-in-low', String(state.cycleLow));
+        setValue('p7fb-in-mode', state.mode);
+        setValue('p7fb-in-top', String(state.greenBoxTopRatio));
+        setValue('p7fb-in-bottom', String(state.greenBoxBottomRatio));
+        const msg = document.getElementById('p7fb-editor-msg');
+        if (msg) msg.textContent = '';
+    }
+
+    function openEditor() {
+        const editor = document.getElementById('p7fb-editor');
+        if (!editor) return;
+        const willShow = editor.hidden;
+        editor.hidden = !willShow;
+        if (willShow) fillEditor();
+    }
+
+    function applyEditor() {
+        const readValue = (id) => {
+            const el = document.getElementById(id);
+            return el ? el.value : '';
+        };
+        const high = Number(readValue('p7fb-in-high'));
+        const low = Number(readValue('p7fb-in-low'));
+        const mode = readValue('p7fb-in-mode');
+        const top = Number(readValue('p7fb-in-top'));
+        const bottom = Number(readValue('p7fb-in-bottom'));
+        const msg = document.getElementById('p7fb-editor-msg');
+
+        if (!finite(high) || high <= 0) {
+            if (msg) msg.textContent = 'El máximo del ciclo debe ser un número mayor que 0.';
+            return;
+        }
+        if (!finite(low) || low <= 0 || low >= high) {
+            if (msg) msg.textContent = 'El mínimo del ciclo debe ser mayor que 0 y menor que el máximo.';
+            return;
+        }
+        if (mode !== 'linear' && mode !== 'log') {
+            if (msg) msg.textContent = 'Selecciona una escala válida.';
+            return;
+        }
+        if (!finite(top) || !finite(bottom) || top < 0 || bottom > 1 || top >= bottom) {
+            if (msg) msg.textContent = 'Los ratios deben cumplir 0 ≤ top < bottom ≤ 1.';
+            return;
+        }
+
+        state = sanitize({
+            cycleHigh: high,
+            cycleLow: low,
+            mode,
+            greenBoxTopRatio: top,
+            greenBoxBottomRatio: bottom
+        });
+        const saved = saveState();
+        render();
+        const editor = document.getElementById('p7fb-editor');
+        if (editor) editor.hidden = true;
+        setStatus(saved
+            ? '✅ Anclajes del ciclo guardados en este navegador.'
+            : '⚠️ Anclajes aplicados; localStorage no disponible.', saved ? 'ok' : 'warn');
+    }
+
+    function resetAnchors() {
+        state = { ...DEFAULT_STATE };
+        const saved = saveState();
+        render();
+        const editor = document.getElementById('p7fb-editor');
+        if (editor && !editor.hidden) fillEditor();
+        setStatus(saved
+            ? '↺ Anclajes por defecto restaurados.'
+            : '↺ Anclajes por defecto aplicados; localStorage no disponible.', saved ? 'ok' : 'warn');
+    }
+
+    async function loadWeekly(force) {
+        if (loading) return;
+        if (!force && cache.rows && (Date.now() - cache.at) < CACHE_MS) {
+            btcPrice = weekly ? weekly.price : btcPrice;
+            render();
+            if (weekly && weekly.stoch) renderStoch(weekly.stoch);
+            setStatus(`✅ Velas 1S en caché · ${new Date(cache.at).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}`, 'ok');
+            return;
+        }
+        loading = true;
+        setStatus('Consultando velas semanales BTCUSDT…');
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT);
+        try {
+            const response = await fetch('https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1w&limit=60', {
+                signal: controller.signal,
+                cache: 'no-store',
+                credentials: 'omit'
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const json = await response.json();
+            if (!Array.isArray(json) || !json.length) throw new Error('Sin velas');
+            const rows = json.map((row) => ({
+                time: Number(row[0]),
+                high: Number(row[2]),
+                low: Number(row[3]),
+                close: Number(row[4])
+            })).filter((row) => finite(row.high) && finite(row.low) && finite(row.close) && row.high > 0 && row.low > 0);
+            if (!rows.length) throw new Error('Velas inválidas');
+            cache = { at: Date.now(), rows };
+            const stoch = computeStoch(rows);
+            const last = rows[rows.length - 1];
+            weekly = { price: last.close, time: last.time, stoch };
+            btcPrice = last.close;
+            render();
+            renderStoch(stoch);
+            setText('p7fb-stoch-note', stoch ? `${fmtWeek(last.time)} · Binance 1S` : 'Sin datos semanales');
+            setStatus(`✅ 60 velas 1S actualizadas ${new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}`, 'ok');
+        } catch (error) {
+            setStatus('⚠️ No se pudieron cargar las velas 1S. Los niveles Fib siguen activos.', 'warn');
+            setText('p7fb-stoch-note', 'Sin datos semanales');
+            if (!weekly) {
+                btcPrice = null;
+                render();
+                renderStoch(null);
+            }
+        } finally {
+            window.clearTimeout(timer);
+            loading = false;
+        }
+    }
+
+    const loaded = readState();
+    state = loaded.state;
+
+    const card = document.createElement('section');
+    card.id = CARD_ID;
+    card.className = 'p7fb-card';
+    card.innerHTML = `
+        <div class="p7fb-head">
+            <div class="p7fb-main">
+                <div class="p7fb-title">📐 Mapa de Ciclo BTC · Fibonacci &amp; Estocástico 1S</div>
+                <div class="p7fb-sub">0.618 / 0.786 del rango del ciclo · estocástico semanal 14,3,3</div>
+            </div>
+            <div class="p7fb-actions">
+                <span id="p7fb-mode" class="p7fb-badge">Lineal</span>
+                <button type="button" id="p7fb-refresh">🔄</button>
+                <button type="button" id="p7fb-edit">✏️ Ajustar Anclajes</button>
+            </div>
+        </div>
+        <div id="p7fb-status" class="p7fb-status">Abriendo la pestaña se cargan las velas 1S.</div>
+        <div class="p7fb-grid">
+            <div class="p7fb-panel">
+                <div class="p7fb-panel-head"><span>Mapa Fibonacci del ciclo</span><b id="p7fb-zone" class="p7fb-badge">—</b></div>
+                <div class="p7fb-ladder">
+                    <div class="p7fb-ladder-inner">
+                        <div class="p7fb-ladder-bar"></div>
+                        <div id="p7fb-box" class="p7fb-box"></div>
+                        <div class="p7fb-line is-high" style="top:0%"><span id="p7fb-high">—</span></div>
+                        <div class="p7fb-line is-fib" id="p7fb-line-618"><span id="p7fb-fib618">—</span></div>
+                        <div class="p7fb-line is-fib" id="p7fb-line-786"><span id="p7fb-fib786">—</span></div>
+                        <div class="p7fb-line is-price" id="p7fb-line-price" hidden><span id="p7fb-btc-label">—</span></div>
+                        <div class="p7fb-line is-low" style="top:100%"><span id="p7fb-low">—</span></div>
+                    </div>
+                </div>
+                <div class="p7fb-fib-summary">
+                    <span>BTC <b id="p7fb-btc">—</b></span>
+                    <span id="p7fb-ratio">Ratio —</span>
+                    <span id="p7fb-box-label">Caja verde —</span>
+                </div>
+            </div>
+            <div class="p7fb-panel">
+                <div class="p7fb-panel-head"><span>Estocástico 1S · 14,3,3</span><b id="p7fb-stoch-badge" class="p7fb-badge">—</b></div>
+                <div class="p7fb-stoch-values">
+                    <div><span>%K</span><strong id="p7fb-k">—</strong></div>
+                    <div><span>%D</span><strong id="p7fb-d">—</strong></div>
+                    <div><span>Cruce</span><b id="p7fb-cross">—</b></div>
+                </div>
+                <div class="p7fb-stoch-track">
+                    <i class="p7fb-zone os"></i><i class="p7fb-zone mid"></i><i class="p7fb-zone ob"></i>
+                    <i id="p7fb-k-marker" class="p7fb-marker is-k" hidden></i>
+                    <i id="p7fb-d-marker" class="p7fb-marker is-d" hidden></i>
+                </div>
+                <div class="p7fb-scale"><span style="left:0%;transform:none;">0</span><span style="left:20%;">20</span><span style="left:50%;">50</span><span style="left:80%;">80</span><span style="left:100%;transform:translateX(-100%);">100</span></div>
+                <svg id="p7fb-spark" class="p7fb-spark" viewBox="0 0 260 54" preserveAspectRatio="none" aria-label="Histórico estocástico semanal"></svg>
+                <div class="p7fb-spark-legend">
+                    <span><i class="p7fb-dot is-k"></i>%K</span>
+                    <span><i class="p7fb-dot is-d"></i>%D</span>
+                    <span id="p7fb-stoch-note">—</span>
+                </div>
+            </div>
+        </div>
+        <div id="p7fb-editor" class="p7fb-editor" hidden>
+            <div class="p7fb-editor-grid">
+                <label>Ciclo máximo ($) <input id="p7fb-in-high" type="number" min="0" step="0.01" /></label>
+                <label>Ciclo mínimo ($) <input id="p7fb-in-low" type="number" min="0" step="0.01" /></label>
+                <label>Escala <select id="p7fb-in-mode"><option value="linear">Lineal</option><option value="log">Logarítmica</option></select></label>
+                <label>Caja verde · borde superior <input id="p7fb-in-top" type="number" min="0" max="1" step="0.001" /></label>
+                <label>Caja verde · borde inferior <input id="p7fb-in-bottom" type="number" min="0" max="1" step="0.001" /></label>
+            </div>
+            <div class="p7fb-editor-actions">
+                <button type="button" id="p7fb-save">Guardar anclajes</button>
+                <button type="button" id="p7fb-cancel">Cancelar</button>
+                <button type="button" id="p7fb-reset">↺ Valores por defecto</button>
+                <span>Clave: <code>crypto_p7_btc_fibo_v1</code></span>
+            </div>
+            <div id="p7fb-editor-msg" class="p7fb-editor-msg"></div>
+        </div>
+    `;
+    kpiGrid.insertAdjacentElement('afterend', card);
+
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        .p7fb-card { background:#0b0e14; border:1px solid #1f2937; border-radius:7px; padding:8px; margin-bottom:8px; }
+        .p7fb-head { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap; }
+        .p7fb-main { min-width:200px; flex:1; }
+        .p7fb-title { font-size:11px; font-weight:800; color:#f59e0b; line-height:1.2; }
+        .p7fb-sub { font-size:8.5px; color:#6b7280; margin-top:1px; }
+        .p7fb-actions { display:flex; gap:5px; align-items:center; flex-wrap:wrap; }
+        .p7fb-actions button { background:#151924; border:1px solid #374151; color:#d1d5db; border-radius:5px; padding:3px 7px; font-size:8px; font-weight:700; cursor:pointer; }
+        .p7fb-actions button:hover { border-color:#3b82f6; color:#93c5fd; }
+        .p7fb-badge { border:1px solid #374151; border-radius:99px; padding:0 5px; line-height:1.5; font-size:7.5px; font-weight:700; white-space:nowrap; color:#9ca3af; }
+        .p7fb-status { font-size:8.5px; color:#9ca3af; line-height:1.4; margin:5px 0; }
+        .p7fb-status.is-ok { color:#6ee7b7; }
+        .p7fb-status.is-warn { color:#fcd34d; }
+        .p7fb-grid { display:grid; grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr); gap:7px; }
+        .p7fb-panel { background:#111827; border:1px solid #1f2937; border-radius:6px; padding:7px 8px; min-width:0; }
+        .p7fb-panel-head { display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; }
+        .p7fb-panel-head span { font-size:7.5px; text-transform:uppercase; letter-spacing:.04em; color:#9ca3af; }
+        .p7fb-ladder { position:relative; height:210px; padding:14px 0; box-sizing:border-box; }
+        .p7fb-ladder-inner { position:relative; height:100%; }
+        .p7fb-ladder-bar { position:absolute; left:9px; top:0; bottom:0; width:8px; border-radius:99px; background:linear-gradient(180deg,#ef4444,#f59e0b 55%,#10b981); opacity:.55; }
+        .p7fb-box { position:absolute; left:2px; width:22px; border-radius:4px; background:rgba(16,185,129,.18); border:1px solid rgba(16,185,129,.55); }
+        .p7fb-line { position:absolute; left:0; right:0; height:0; border-top:1px dashed rgba(148,163,184,.35); }
+        .p7fb-line span { position:absolute; left:32px; transform:translateY(-50%); font-size:8px; color:#cbd5e1; white-space:nowrap; }
+        .p7fb-line.is-high { border-top-color:#ef4444; }
+        .p7fb-line.is-high span { color:#fca5a5; }
+        .p7fb-line.is-low { border-top-color:#10b981; }
+        .p7fb-line.is-low span { color:#6ee7b7; }
+        .p7fb-line.is-fib { border-top-color:rgba(59,130,246,.65); }
+        .p7fb-line.is-fib span { color:#93c5fd; }
+        .p7fb-line.is-price { border-top:2px solid #fff; z-index:2; }
+        .p7fb-line.is-price span { left:auto; right:0; color:#fff; font-weight:800; background:rgba(11,14,20,.78); padding:1px 3px; border-radius:3px; }
+        .p7fb-fib-summary { display:flex; justify-content:space-between; gap:6px; flex-wrap:wrap; font-size:7.5px; color:#6b7280; margin-top:2px; }
+        .p7fb-fib-summary b { color:#e5e7eb; }
+        .p7fb-stoch-values { display:grid; grid-template-columns:1fr 1fr 1fr; gap:5px; margin-top:5px; }
+        .p7fb-stoch-values span { display:block; font-size:7px; color:#9ca3af; text-transform:uppercase; letter-spacing:.03em; }
+        .p7fb-stoch-values strong { display:block; font-size:16px; line-height:1.1; color:#e5e7eb; margin-top:1px; }
+        .p7fb-stoch-values b { display:block; font-size:8.5px; line-height:1.3; color:#93c5fd; margin-top:3px; }
+        .p7fb-stoch-track { position:relative; display:flex; height:10px; border:1px solid #1f2937; border-radius:99px; overflow:hidden; margin-top:5px; background:#0b0e14; }
+        .p7fb-zone { display:block; height:100%; }
+        .p7fb-zone.os { flex:0 0 20%; background:rgba(16,185,129,.4); }
+        .p7fb-zone.mid { flex:0 0 60%; background:rgba(59,130,246,.18); }
+        .p7fb-zone.ob { flex:0 0 20%; background:rgba(239,68,68,.4); }
+        .p7fb-marker { position:absolute; top:-4px; bottom:-4px; width:2px; }
+        .p7fb-marker.is-k { background:#3b82f6; box-shadow:0 0 5px #3b82f6; }
+        .p7fb-marker.is-d { width:0; border-left:2px dashed #f59e0b; }
+        .p7fb-scale { position:relative; height:11px; font-size:6.5px; color:#6b7280; margin-top:1px; }
+        .p7fb-scale span { position:absolute; transform:translateX(-50%); }
+        .p7fb-spark { display:block; width:100%; height:54px; margin-top:5px; background:#0b0e14; border:1px solid #1f2937; border-radius:4px; }
+        .p7fb-spark-legend { display:flex; gap:8px; align-items:center; font-size:7px; color:#6b7280; margin-top:2px; flex-wrap:wrap; }
+        .p7fb-dot { display:inline-block; width:6px; height:2px; margin-right:3px; vertical-align:middle; }
+        .p7fb-dot.is-k { background:#3b82f6; }
+        .p7fb-dot.is-d { background:#f59e0b; }
+        #p7fb-stoch-note { margin-left:auto; }
+        .p7fb-editor { background:#0b0e14; border:1px solid #3b82f6; border-radius:6px; padding:7px 8px; margin-top:7px; }
+        .p7fb-editor-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; }
+        .p7fb-editor-grid label { display:flex; flex-direction:column; gap:2px; font-size:8px; color:#9ca3af; }
+        .p7fb-editor-grid input, .p7fb-editor-grid select { width:100%; box-sizing:border-box; background:#111827; border:1px solid #374151; color:#fff; border-radius:5px; padding:4px 5px; font-size:10px; }
+        .p7fb-editor-actions { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-top:6px; }
+        .p7fb-editor-actions button { background:#151924; border:1px solid #374151; color:#d1d5db; border-radius:5px; padding:3px 7px; font-size:8px; font-weight:700; cursor:pointer; }
+        .p7fb-editor-actions button:hover { border-color:#3b82f6; color:#93c5fd; }
+        .p7fb-editor-actions span { font-size:7px; color:#6b7280; }
+        .p7fb-editor-actions code { color:#93c5fd; }
+        .p7fb-editor-msg { min-height:10px; margin-top:4px; font-size:8px; color:#fca5a5; }
+        @media (max-width: 760px) {
+            .p7fb-grid { grid-template-columns:1fr; }
+            .p7fb-editor-grid { grid-template-columns:1fr; }
+        }
+    `;
+    document.head.appendChild(style);
+
+    document.getElementById('p7fb-edit').addEventListener('click', openEditor);
+    document.getElementById('p7fb-save').addEventListener('click', applyEditor);
+    document.getElementById('p7fb-cancel').addEventListener('click', () => {
+        const editor = document.getElementById('p7fb-editor');
+        if (editor) editor.hidden = true;
+    });
+    document.getElementById('p7fb-reset').addEventListener('click', resetAnchors);
+    document.getElementById('p7fb-refresh').addEventListener('click', () => loadWeekly(true));
+
+    const tab = document.getElementById('p7b-tab');
+    if (tab) tab.addEventListener('click', () => loadWeekly(false));
+
+    render();
+    renderStoch(null);
+    if (loaded.error) setStatus('⚠️ localStorage no disponible; usando anclajes por defecto.', 'warn');
+    else if (loaded.saved) setStatus('Anclajes locales cargados. Abre la pestaña para actualizar las velas 1S.');
+    if (paneIsVisible()) window.setTimeout(() => loadWeekly(false), 160);
+    function paneIsVisible() {
+        const pane = document.getElementById('p7b-pane');
+        return Boolean(pane && pane.style.display === 'block');
+    }
+})();
